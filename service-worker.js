@@ -367,8 +367,7 @@ self.addEventListener('push', event => {
   event.waitUntil(
     self.registration.showNotification(title, {
       body,
-      icon: '/icons/icon-192.png',
-      badge: '/icons/badge-72.png',
+      icon: '/icons/gst-market.svg',
       vibrate: [200, 100, 200],
       data,
       actions,
