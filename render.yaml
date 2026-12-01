@@ -7,6 +7,8 @@ services:
     startCommand: flask --app backend.wsgi:app db upgrade && gunicorn backend.wsgi:app
     healthCheckPath: /api/health
     envVars:
+      - key: APP_ENV
+        value: production
       - key: DATABASE_URL
         sync: false
       - key: SECRET_KEY
