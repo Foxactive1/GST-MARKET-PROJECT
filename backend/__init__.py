@@ -22,8 +22,16 @@ migrate = Migrate()
 jwt = JWTManager()
 
 
+def _is_production():
+    return os.getenv("APP_ENV", "").strip().lower() in {"production", "prod"}
+
+
 def _database_url():
-    value = os.getenv("DATABASE_URL", "sqlite:///gst-market-dev.db").strip()
+    value = os.getenv("DATABASE_URL", "").strip()
+    if not value:
+        if _is_production():
+            raise RuntimeError("DATABASE_URL é obrigatória em produção; configure o PostgreSQL/Neon.")
+        value = "sqlite:///gst-market-dev.db"
     if value.startswith("postgres://"):
         value = value.replace("postgres://", "postgresql+psycopg://", 1)
     elif value.startswith("postgresql://"):
@@ -33,12 +41,13 @@ def _database_url():
 
 def create_app(test_config=None):
     app = Flask(__name__)
+    production = _is_production()
     app.config.update(
-        SECRET_KEY=os.getenv("SECRET_KEY") or ("dev-only-change-me" if os.getenv("FLASK_ENV") != "production" else None),
+        SECRET_KEY=os.getenv("SECRET_KEY") or (None if production else "dev-only-change-me"),
         SQLALCHEMY_DATABASE_URI=_database_url(),
         SQLALCHEMY_TRACK_MODIFICATIONS=False,
         SQLALCHEMY_ENGINE_OPTIONS={"pool_pre_ping": True, "pool_recycle": 300},
-        JWT_SECRET_KEY=os.getenv("JWT_SECRET_KEY") or os.getenv("SECRET_KEY") or ("dev-only-change-me" if os.getenv("FLASK_ENV") != "production" else None),
+        JWT_SECRET_KEY=os.getenv("JWT_SECRET_KEY") or os.getenv("SECRET_KEY") or (None if production else "dev-only-change-me"),
         JWT_ACCESS_TOKEN_EXPIRES=timedelta(hours=8),
         MAX_CONTENT_LENGTH=16 * 1024 * 1024,
     )
@@ -53,6 +62,8 @@ def create_app(test_config=None):
 
     raw_origins = os.getenv("CORS_ORIGINS", "")
     origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
+    if production and not origins:
+        raise RuntimeError("Configure CORS_ORIGINS com a origem HTTPS do frontend em produção.")
     CORS(app, resources={r"/api/*": {"origins": origins or ["http://localhost:8000", "http://127.0.0.1:8000"]}},
          allow_headers=["Content-Type", "Authorization", "If-Match"],
          methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
