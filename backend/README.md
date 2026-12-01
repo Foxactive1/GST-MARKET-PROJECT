@@ -11,7 +11,7 @@ python -m venv .venv
 source .venv/bin/activate                 # Windows: .venv\\Scripts\\activate
 pip install -r requirements.txt
 cp .env.example .env
-# Edite DATABASE_URL, SECRET_KEY, JWT_SECRET_KEY e CORS_ORIGINS
+# Edite APP_ENV=development, DATABASE_URL, SECRET_KEY, JWT_SECRET_KEY e CORS_ORIGINS
 flask --app backend.wsgi:app db upgrade
 flask --app backend.wsgi:app create-admin
 flask --app backend.wsgi:app run
@@ -28,12 +28,12 @@ O serviço também aplica essa migração automaticamente ao iniciar. O script S
 ## Publicação
 
 1. Publique o serviço web deste repositório no Render usando o `render.yaml`.
-2. Configure `DATABASE_URL` com a URL pooled do Neon e `CORS_ORIGINS` com a origem exata da PWA (sem barra final). Render gera `SECRET_KEY` e `JWT_SECRET_KEY`. A busca de preços usa a rota autenticada `/api/price-search`; se a API do Mercado Livre exigir credencial para sua aplicação, configure `MERCADOLIBRE_ACCESS_TOKEN` como variável secreta.
+2. Configure `DATABASE_URL` com a URL pooled do Neon e `CORS_ORIGINS` com a origem exata da PWA (sem barra final). O `render.yaml` define `APP_ENV=production`; Render gera `SECRET_KEY` e `JWT_SECRET_KEY`. A API falha na inicialização se banco, chaves ou CORS não estiverem configurados. A busca de preços usa a rota autenticada `/api/price-search`; se a API do Mercado Livre exigir credencial para sua aplicação, configure `MERCADOLIBRE_ACCESS_TOKEN` como variável secreta.
 3. O comando de inicialização do Render aplica as migrações versionadas antes de iniciar a API.
 4. Crie o primeiro usuário no shell do serviço: `flask --app backend.wsgi:app create-admin`. Use `create-user` para cadastrar operadores/admins adicionais.
 5. Copie a URL HTTPS do serviço para `GST_API_BASE_URL` em `js/api-config.js` e publique novamente o frontend. Essa configuração também é necessária para a pesquisa de preços, que passa pelo backend.
 
-O health check em `/api/health` confirma que a API consegue consultar o Neon. A integração de backend só é ativada quando `GST_API_BASE_URL` tem uma URL; vazia, a demonstração continua usando o login local já existente.
+O health check em `/api/health` confirma que a API consegue consultar o Neon. O login exige `GST_API_BASE_URL` configurada e uma conta cadastrada no backend. Não existem credenciais padrão ou autenticação fictícia no frontend. Se a API estiver indisponível temporariamente, uma sessão JWT previamente validada pode continuar acessando a cópia local; operações remotas permanecem pendentes até a conexão voltar.
 
 ## API
 
@@ -50,3 +50,11 @@ O primeiro `PUT` usa versão `0`. Atualizações de versões antigas recebem HTT
 O banco possui tabelas relacionais para produtos e estoque, clientes e fidelidade, fornecedores e pedidos de compra, vendas e itens, sessões de caixa, movimentos de estoque e histórico de preços. Cada registro operacional é associado à loja.
 
 Nesta etapa, a PWA ainda envia e recebe o estado completo em `store_state` para preservar o funcionamento offline e a compatibilidade atual. As tabelas relacionais estão criadas e modeladas, mas as rotas atuais ainda não projetam automaticamente o snapshot nessas tabelas. As senhas ficam somente na tabela de usuários, protegidas por hash.
+
+
+## Segurança e limites da sincronização atual
+
+- Cada requisição autenticada revalida o usuário no banco; contas desativadas perdem acesso mesmo que ainda exista um JWT não expirado.
+- A gravação inicial do snapshot bloqueia a linha da loja no PostgreSQL para serializar primeiras gravações concorrentes.
+- O endpoint legado `/api/state` ainda recebe um snapshot integral. Portanto, a autorização fina por módulo/operação ainda depende da migração para endpoints transacionais por domínio. Não exponha o backend a perfis não confiáveis até essa migração.
+- O arquivo `clientes.csv` contém apenas fixtures sintéticas, sem CPF ou telefone reais.

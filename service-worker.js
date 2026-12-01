@@ -10,7 +10,7 @@
  * - Stale While Revalidate:  Páginas HTML
  */
 
-const CACHE_VERSION = 'v1.0.4';
+const CACHE_VERSION = 'v1.0.5';
 
 // Caches separados por tipo — facilita invalidação seletiva
 const CACHE_STATIC  = `gst-static-${CACHE_VERSION}`;
@@ -59,8 +59,10 @@ const STATIC_ASSETS = [
   `${BASE}js/modules/fornecedores.js`,
   `${BASE}js/modules/relatorios.js`,
   `${BASE}js/modules/fidelidade.js`,
-  `${BASE}icons/icon-192.png`,
-  `${BASE}icons/icon-512.png`,
+  `${BASE}js/modules/pedidos.js`,
+  `${BASE}js/modules/price-intelligence.js`,
+  `${BASE}js/modules/price-monitor.js`,
+  `${BASE}icons/gst-market.svg`,
 ];
 
 // CDN — cache isolado para não contaminar CACHE_STATIC
@@ -365,8 +367,7 @@ self.addEventListener('push', event => {
   event.waitUntil(
     self.registration.showNotification(title, {
       body,
-      icon: '/icons/icon-192.png',
-      badge: '/icons/badge-72.png',
+      icon: '/icons/gst-market.svg',
       vibrate: [200, 100, 200],
       data,
       actions,

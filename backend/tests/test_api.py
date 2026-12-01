@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -12,8 +13,8 @@ class ApiTestCase(unittest.TestCase):
     def setUp(self):
         self.app = create_app({
             "TESTING": True,
-            "SECRET_KEY": "test-secret",
-            "JWT_SECRET_KEY": "test-jwt-secret",
+            "SECRET_KEY": "test-secret-for-gst-market-tests-32-bytes",
+            "JWT_SECRET_KEY": "test-jwt-secret-for-gst-market-tests-32-bytes",
             "SQLALCHEMY_DATABASE_URI": "sqlite://",
         })
         self.client = self.app.test_client()
@@ -43,6 +44,11 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response.get_json()["access_token"]
 
+    def test_production_requires_database_configuration(self):
+        with patch.dict(os.environ, {"APP_ENV": "production"}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "DATABASE_URL"):
+                create_app()
+
     def test_health_checks_database(self):
         response = self.client.get("/api/health")
         self.assertEqual(response.status_code, 200)
@@ -57,6 +63,28 @@ class ApiTestCase(unittest.TestCase):
     def test_price_search_requires_authentication(self):
         response = self.client.get("/api/price-search?q=arroz")
         self.assertEqual(response.status_code, 401)
+
+    def test_price_search_is_restricted_to_admin_role(self):
+        with self.app.app_context():
+            store = Store.query.first()
+            db.session.add(User(
+                store_id=store.id,
+                username="operador",
+                name="Operador",
+                password_hash=generate_password_hash("senha-de-teste"),
+                role="operador",
+            ))
+            db.session.commit()
+
+        response = self.client.post("/api/auth/login", json={
+            "username": "operador", "password": "senha-de-teste"
+        })
+        token = response.get_json()["access_token"]
+        denied = self.client.get(
+            "/api/price-search?q=arroz",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(denied.status_code, 403)
 
     def test_price_search_normalizes_marketplace_results(self):
         token = self._token()
@@ -95,6 +123,32 @@ class ApiTestCase(unittest.TestCase):
         response = self.client.get(
             "/api/price-search?q= ",
             headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_deactivated_user_cannot_reuse_existing_jwt(self):
+        token = self._token()
+        with self.app.app_context():
+            user = User.query.filter_by(username="admin").first()
+            user.active = False
+            db.session.commit()
+
+        headers = {"Authorization": f"Bearer {token}"}
+        self.assertEqual(self.client.get("/api/auth/me", headers=headers).status_code, 401)
+        self.assertEqual(self.client.get("/api/state", headers=headers).status_code, 401)
+        self.assertEqual(self.client.put(
+            "/api/state", headers=headers, json={"state": {}, "version": 0}
+        ).status_code, 401)
+        self.assertEqual(self.client.get(
+            "/api/price-search?q=arroz", headers=headers
+        ).status_code, 401)
+
+    def test_state_rejects_boolean_version(self):
+        token = self._token()
+        response = self.client.put(
+            "/api/state",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"state": {}, "version": True},
         )
         self.assertEqual(response.status_code, 400)
 

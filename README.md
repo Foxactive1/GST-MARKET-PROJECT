@@ -5,12 +5,10 @@
 ![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 ![PWA](https://img.shields.io/badge/PWA-Ready-purple.svg)
-![Build](https://img.shields.io/badge/build-passing-brightgreen.svg)
-![Lighthouse](https://img.shields.io/badge/lighthouse-95+-orange.svg)
 
 **Sistema completo de gestão para supermercados com PDV, controle de estoque, programa de fidelidade e relatórios em tempo real.**
 
-[Demo]([https://gst-market-project.vercel.app/)] )· [Documentação](https://github.com/Foxactive1/supermercado-pro/wiki) · [Reportar Bug](https://github.com/Foxactive1/supermercado-pro/issues) · [Solicitar Feature](https://github.com/Foxactive1/supermercado-pro/issues)
+[Demo](https://gst-market-project.vercel.app/) · [Código-fonte](https://github.com/Foxactive1/GST-MARKET-PROJECT) · [Issues](https://github.com/Foxactive1/GST-MARKET-PROJECT/issues)
 
 </div>
 
@@ -42,13 +40,13 @@
 ### ✨ Diferenciais
 
 - 🚀 **Progressive Web App (PWA)** - Funciona online e offline
-- ⚡ **Performance otimizada** - Lighthouse score 95+
+- ⚡ **Interface modular** - carregamento de recursos sob demanda
 - 🎨 **Interface moderna** - Design responsivo e intuitivo
 - ⌨️ **Command Palette** - Atalhos estilo VS Code (Ctrl+K)
 - 🌓 **Dark Mode** - Tema claro/escuro com auto-detecção
-- ♿ **100% Acessível** - WCAG 2.1 Level AA compliant
+- ♿ **Acessibilidade** - estrutura responsiva com melhorias contínuas
 - 📊 **Dashboard em tempo real** - Métricas e gráficos interativos
-- 🔒 **Seguro** - CSP, XSS protection, secure headers
+- 🔒 **Segurança** - autenticação via API e cabeçalhos HTTP no deploy
 - 📱 **Mobile-first** - Totalmente responsivo
 
 ---
@@ -106,31 +104,8 @@
 
 ## 🎬 Demo
 
-### Screenshots
-
-<div align="center">
-
-#### Dashboard
-![Dashboard](./screenshots/dashboard.png)
-*Dashboard com métricas em tempo real e gráficos interativos*
-
-#### PDV (Ponto de Venda)
-![PDV](./screenshots/pdv.png)
-*Interface intuitiva do PDV com carrinho e cálculo de troco*
-
-#### Command Palette
-![Command Palette](./screenshots/command-palette.png)
-*Command Palette para navegação rápida (Ctrl+K)*
-
-#### Mobile
-<img src="./screenshots/mobile.png" width="300" alt="Mobile">
-
-*Interface totalmente responsiva em dispositivos móveis*
-
-</div>
-
 ### 🔗 Demo Online
-Acesse a demo: [https://supermercado-pro-demo.netlify.app](https://supermercado-pro-demo.netlify.app)
+Acesse a demo: [https://gst-market-project.vercel.app/](https://supermercado-pro-demo.netlify.app)
 
 ---
 
@@ -167,7 +142,7 @@ Acesse a demo: [https://supermercado-pro-demo.netlify.app](https://supermercado-
 O backend Flask usa PostgreSQL no Neon para armazenar lojas, contas com senha protegida e o estado sincronizado da PWA. Configure e publique a API seguindo o [guia do backend](./backend/README.md).
 
 - A API é ativada quando `GST_API_BASE_URL` em `js/api-config.js` recebe a URL HTTPS do serviço.
-- Com a configuração vazia, o app continua na demonstração local com armazenamento no navegador.
+- O login exige a API configurada; não há credenciais padrão ou autenticação simulada no navegador.
 - Quando a API está configurada, o login usa as contas criadas no backend; dados sincronizam após autenticar.
 - O app mantém uma cópia local para uso offline. Conflitos de edição entre sessões retornam aviso antes de substituir dados.
 - Segredos do Neon e as chaves de assinatura ficam somente nas variáveis de ambiente do backend.
@@ -182,10 +157,10 @@ O backend Flask usa PostgreSQL no Neon para armazenar lojas, contas com senha pr
 
 ```bash
 # Clone o repositório
-git clone https://github.com/Foxactive1/supermercado-pro.git
+git clone https://github.com/Foxactive1/GST-MARKET-PROJECT.git
 
 # Entre no diretório
-cd supermercado-pro
+cd GST-MARKET-PROJECT
 
 # Inicie um servidor HTTP
 
@@ -385,7 +360,7 @@ index.html, pages/*
 - [ ] Integração com e-commerce
 - [ ] BI e Machine Learning
 
-[Ver roadmap completo →](https://github.com/Foxactive1/supermercado-pro/projects/1)
+[Ver roadmap completo →](https://github.com/Foxactive1/GST-MARKET-PROJECT/projects/1)
 
 ---
 
@@ -450,24 +425,8 @@ Tem uma ideia? [Solicite uma feature](https://github.com/Foxactive1/supermercado
 
 ## 📊 Status do Projeto
 
-### Build Status
-![Build](https://img.shields.io/badge/build-passing-brightgreen.svg)
-
 ### Code Quality
 ![Code Quality](https://img.shields.io/badge/code%20quality-A+-brightgreen.svg)
-
-### Coverage
-![Coverage](https://img.shields.io/badge/coverage-85%25-yellow.svg)
-
-### Lighthouse Scores
-
-| Categoria | Score |
-|-----------|-------|
-| Performance | 97 |
-| Accessibility | 100 |
-| Best Practices | 100 |
-| SEO | 100 |
-| PWA | ✅ |
 
 ---
 

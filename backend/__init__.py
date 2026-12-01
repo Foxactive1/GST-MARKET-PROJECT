@@ -22,8 +22,16 @@ migrate = Migrate()
 jwt = JWTManager()
 
 
+def _is_production():
+    return os.getenv("APP_ENV", "").strip().lower() in {"production", "prod"}
+
+
 def _database_url():
-    value = os.getenv("DATABASE_URL", "sqlite:///gst-market-dev.db").strip()
+    value = os.getenv("DATABASE_URL", "").strip()
+    if not value:
+        if _is_production():
+            raise RuntimeError("DATABASE_URL é obrigatória em produção; configure o PostgreSQL/Neon.")
+        value = "sqlite:///gst-market-dev.db"
     if value.startswith("postgres://"):
         value = value.replace("postgres://", "postgresql+psycopg://", 1)
     elif value.startswith("postgresql://"):
@@ -33,12 +41,13 @@ def _database_url():
 
 def create_app(test_config=None):
     app = Flask(__name__)
+    production = _is_production()
     app.config.update(
-        SECRET_KEY=os.getenv("SECRET_KEY") or ("dev-only-change-me" if os.getenv("FLASK_ENV") != "production" else None),
+        SECRET_KEY=os.getenv("SECRET_KEY") or (None if production else "dev-only-change-me"),
         SQLALCHEMY_DATABASE_URI=_database_url(),
         SQLALCHEMY_TRACK_MODIFICATIONS=False,
         SQLALCHEMY_ENGINE_OPTIONS={"pool_pre_ping": True, "pool_recycle": 300},
-        JWT_SECRET_KEY=os.getenv("JWT_SECRET_KEY") or os.getenv("SECRET_KEY") or ("dev-only-change-me" if os.getenv("FLASK_ENV") != "production" else None),
+        JWT_SECRET_KEY=os.getenv("JWT_SECRET_KEY") or os.getenv("SECRET_KEY") or (None if production else "dev-only-change-me"),
         JWT_ACCESS_TOKEN_EXPIRES=timedelta(hours=8),
         MAX_CONTENT_LENGTH=16 * 1024 * 1024,
     )
@@ -53,6 +62,8 @@ def create_app(test_config=None):
 
     raw_origins = os.getenv("CORS_ORIGINS", "")
     origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
+    if production and not origins:
+        raise RuntimeError("Configure CORS_ORIGINS com a origem HTTPS do frontend em produção.")
     CORS(app, resources={r"/api/*": {"origins": origins or ["http://localhost:8000", "http://127.0.0.1:8000"]}},
          allow_headers=["Content-Type", "Authorization", "If-Match"],
          methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
@@ -77,6 +88,8 @@ def create_app(test_config=None):
         if not username or not password:
             return jsonify(error="Informe usuário e senha."), 400
         user = User.query.filter_by(username=username.lower(), active=True).first()
+        if user and user.role not in ("admin", "operador"):
+            user = None
         if not user or not check_password_hash(user.password_hash, password):
             return jsonify(error="Usuário ou senha inválidos."), 401
         token = create_access_token(identity=user.id, additional_claims={"store_id": user.store_id, "role": user.role})
@@ -87,24 +100,35 @@ def create_app(test_config=None):
             expires_in=28800,
         )
 
+    def authenticated_user():
+        """Load the principal from the database; JWT claims alone are not authoritative."""
+        user = db.session.get(User, get_jwt_identity())
+        if not user or not user.active or user.role not in ("admin", "operador"):
+            return None
+        return user
+
     @app.get("/api/auth/me")
     @jwt_required()
     def me():
-        user = db.session.get(User, get_jwt_identity())
-        if not user or not user.active:
+        user = authenticated_user()
+        if not user:
             return jsonify(error="Sessão inválida."), 401
         return jsonify(user={"id": user.id, "username": user.username, "nome": user.name, "email": user.email,
                              "role": user.role, "store_id": user.store_id})
 
     def current_store_id():
-        from flask_jwt_extended import get_jwt
-        claims = get_jwt()
-        return claims.get("store_id")
+        user = authenticated_user()
+        return user.store_id if user else None
 
     @app.get("/api/price-search")
     @jwt_required()
     def price_search():
         """Search Mercado Livre listings through the authenticated backend."""
+        user = authenticated_user()
+        if not user:
+            return jsonify(error="Sessão inválida."), 401
+        if user.role != "admin":
+            return jsonify(error="Acesso restrito a administradores."), 403
         query = str(request.args.get("q", "")).strip()
         if len(query) < 2:
             return jsonify(error="Informe ao menos 2 caracteres para pesquisar."), 400
@@ -161,7 +185,10 @@ def create_app(test_config=None):
     @app.get("/api/state")
     @jwt_required()
     def get_state():
-        row = StoreState.query.filter_by(store_id=current_store_id()).first()
+        store_id = current_store_id()
+        if not store_id:
+            return jsonify(error="Sessão inválida."), 401
+        row = StoreState.query.filter_by(store_id=store_id).first()
         return jsonify(state=row.payload if row else None, version=row.version if row else 0,
                        updated_at=row.updated_at.isoformat() if row else None)
 
@@ -171,9 +198,18 @@ def create_app(test_config=None):
         body = request.get_json(silent=True) or {}
         payload = body.get("state")
         expected = body.get("version")
-        if not isinstance(payload, dict) or not isinstance(expected, int) or expected < 0:
+        if (not isinstance(payload, dict) or not isinstance(expected, int)
+                or isinstance(expected, bool) or expected < 0):
             return jsonify(error="Envie state (objeto) e version (inteiro)."), 400
         store_id = current_store_id()
+        if not store_id:
+            return jsonify(error="Sessão inválida."), 401
+
+        # Lock the parent row too: unlike a missing StoreState row, the Store
+        # already exists, so PostgreSQL can serialize concurrent first writes.
+        store = Store.query.filter_by(id=store_id).with_for_update().first()
+        if not store:
+            return jsonify(error="Loja não encontrada."), 401
         row = StoreState.query.filter_by(store_id=store_id).with_for_update().first()
         current_version = row.version if row else 0
         if expected != current_version:
