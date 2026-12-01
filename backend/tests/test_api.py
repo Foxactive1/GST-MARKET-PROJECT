@@ -1,7 +1,7 @@
 import json
+import os
 import unittest
 from unittest.mock import MagicMock, patch
-import os
 
 from werkzeug.security import generate_password_hash
 
