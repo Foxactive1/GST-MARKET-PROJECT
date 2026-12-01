@@ -98,6 +98,32 @@ class ApiTestCase(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
+    def test_deactivated_user_cannot_reuse_existing_jwt(self):
+        token = self._token()
+        with self.app.app_context():
+            user = User.query.filter_by(username="admin").first()
+            user.active = False
+            db.session.commit()
+
+        headers = {"Authorization": f"Bearer {token}"}
+        self.assertEqual(self.client.get("/api/auth/me", headers=headers).status_code, 401)
+        self.assertEqual(self.client.get("/api/state", headers=headers).status_code, 401)
+        self.assertEqual(self.client.put(
+            "/api/state", headers=headers, json={"state": {}, "version": 0}
+        ).status_code, 401)
+        self.assertEqual(self.client.get(
+            "/api/price-search?q=arroz", headers=headers
+        ).status_code, 401)
+
+    def test_state_rejects_boolean_version(self):
+        token = self._token()
+        response = self.client.put(
+            "/api/state",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"state": {}, "version": True},
+        )
+        self.assertEqual(response.status_code, 400)
+
     def test_state_requires_auth_and_uses_optimistic_version(self):
         self.assertEqual(self.client.get("/api/state").status_code, 401)
         token = self._token()
