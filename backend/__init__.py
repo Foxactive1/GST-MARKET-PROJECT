@@ -77,6 +77,8 @@ def create_app(test_config=None):
         if not username or not password:
             return jsonify(error="Informe usuário e senha."), 400
         user = User.query.filter_by(username=username.lower(), active=True).first()
+        if user and user.role not in ("admin", "operador"):
+            user = None
         if not user or not check_password_hash(user.password_hash, password):
             return jsonify(error="Usuário ou senha inválidos."), 401
         token = create_access_token(identity=user.id, additional_claims={"store_id": user.store_id, "role": user.role})
@@ -90,7 +92,7 @@ def create_app(test_config=None):
     def authenticated_user():
         """Load the principal from the database; JWT claims alone are not authoritative."""
         user = db.session.get(User, get_jwt_identity())
-        if not user or not user.active:
+        if not user or not user.active or user.role not in ("admin", "operador"):
             return None
         return user
 
@@ -111,8 +113,11 @@ def create_app(test_config=None):
     @jwt_required()
     def price_search():
         """Search Mercado Livre listings through the authenticated backend."""
-        if not authenticated_user():
+        user = authenticated_user()
+        if not user:
             return jsonify(error="Sessão inválida."), 401
+        if user.role != "admin":
+            return jsonify(error="Acesso restrito a administradores."), 403
         query = str(request.args.get("q", "")).strip()
         if len(query) < 2:
             return jsonify(error="Informe ao menos 2 caracteres para pesquisar."), 400
