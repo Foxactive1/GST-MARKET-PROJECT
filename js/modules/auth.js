@@ -6,30 +6,14 @@
 window.auth = (function() {
     const AUTH_KEY = 'supermercado_auth';
 
-    // Agora usamos um array de usuários (admin e operador)
-    const MOCK_USERS = [
-        {
-            username: 'admin',
-            password: 'admin',
-            nome: 'Administrador',
-            email: 'admin@supermercado.com',
-            role: 'admin'
-        },
-        {
-            username: 'operador',
-            password: 'operador',
-            nome: 'Operador',
-            email: 'operador@supermercado.com',
-            role: 'operador'
-        }
-    ];
-
     function isAuthenticated() {
         const authData = localStorage.getItem(AUTH_KEY) || sessionStorage.getItem(AUTH_KEY);
         if (!authData) return false;
         try {
             const parsed = JSON.parse(authData);
-            return !!parsed.user && !!parsed.timestamp;
+            return !!parsed.user && !!parsed.timestamp &&
+                   typeof parsed.token === 'string' && parsed.token.length > 20 &&
+                   !parsed.token.startsWith('fake-');
         } catch {
             return false;
         }
@@ -46,37 +30,35 @@ window.auth = (function() {
     }
 
     async function login(username, password, rememberMe = false) {
-        if (window.gstApi?.isConfigured()) {
-            const result = await window.gstApi.login(username, password);
-            const user = result.user;
-            const authData = { user, timestamp: Date.now(), token: result.access_token };
-            const storage = rememberMe ? localStorage : sessionStorage;
-            storage.setItem(AUTH_KEY, JSON.stringify(authData));
-            await window.gstApi.restoreState();
-            return { success: true, user };
+        if (!window.gstApi?.isConfigured()) {
+            throw new Error('API não configurada. Configure GST_API_BASE_URL para habilitar o acesso seguro.');
         }
-        return new Promise((resolve, reject) => {
-            setTimeout(() => {
-                const user = MOCK_USERS.find(u => u.username === username && u.password === password);
-                if (!user) {
-                    reject({ success: false, message: 'Usuário ou senha inválidos' });
-                    return;
-                }
-                const authData = {
-                    user: { username: user.username, nome: user.nome, email: user.email, role: user.role },
-                    timestamp: Date.now(),
-                    token: 'fake-jwt-token-' + Math.random().toString(36).substring(2)
-                };
-                const storage = rememberMe ? localStorage : sessionStorage;
-                storage.setItem(AUTH_KEY, JSON.stringify(authData));
-                resolve({ success: true, user: authData.user });
-            }, 350);
-        });
+        const result = await window.gstApi.login(username, password);
+        if (!result?.access_token || !result?.user) {
+            throw new Error('A API retornou uma resposta de autenticação inválida.');
+        }
+        const user = result.user;
+        const authData = { user, timestamp: Date.now(), token: result.access_token };
+        const storage = rememberMe ? localStorage : sessionStorage;
+        storage.setItem(AUTH_KEY, JSON.stringify(authData));
+        try {
+            await window.gstApi.restoreState();
+        } catch (error) {
+            storage.removeItem(AUTH_KEY);
+            window.gstApi.clearSession();
+            throw error;
+        }
+        return { success: true, user };
     }
 
     async function restoreSession() {
         if (!isAuthenticated()) return false;
-        if (!window.gstApi?.isConfigured()) return true;
+        if (!window.gstApi?.isConfigured()) {
+            localStorage.removeItem(AUTH_KEY);
+            sessionStorage.removeItem(AUTH_KEY);
+            window.gstApi?.clearSession?.();
+            return false;
+        }
         try {
             const result = await window.gstApi.request('/auth/me');
             const stored = localStorage.getItem(AUTH_KEY) || sessionStorage.getItem(AUTH_KEY);
@@ -160,7 +142,7 @@ window.auth = (function() {
                         </div>
                         <div class="card-footer text-center py-3">
                             <small class="text-muted">
-                                ${window.gstApi?.isConfigured() ? 'Entre com um usuário cadastrado no backend.' : 'Use admin / admin ou operador / operador na demonstração local.'}
+                                ${window.gstApi?.isConfigured() ? 'Entre com um usuário cadastrado no backend.' : 'A API ainda não está configurada. Configure GST_API_BASE_URL para habilitar o login.'}
                             </small>
                         </div>
                     </div>
