@@ -104,29 +104,6 @@
 
 ## 🎬 Demo
 
-### Screenshots
-
-<div align="center">
-
-#### Dashboard
-![Dashboard](./screenshots/dashboard.png)
-*Dashboard com métricas em tempo real e gráficos interativos*
-
-#### PDV (Ponto de Venda)
-![PDV](./screenshots/pdv.png)
-*Interface intuitiva do PDV com carrinho e cálculo de troco*
-
-#### Command Palette
-![Command Palette](./screenshots/command-palette.png)
-*Command Palette para navegação rápida (Ctrl+K)*
-
-#### Mobile
-<img src="./screenshots/mobile.png" width="300" alt="Mobile">
-
-*Interface totalmente responsiva em dispositivos móveis*
-
-</div>
-
 ### 🔗 Demo Online
 Acesse a demo: [https://gst-market-project.vercel.app/](https://supermercado-pro-demo.netlify.app)
 
