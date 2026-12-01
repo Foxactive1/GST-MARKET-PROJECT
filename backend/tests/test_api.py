@@ -58,6 +58,28 @@ class ApiTestCase(unittest.TestCase):
         response = self.client.get("/api/price-search?q=arroz")
         self.assertEqual(response.status_code, 401)
 
+    def test_price_search_is_restricted_to_admin_role(self):
+        with self.app.app_context():
+            store = Store.query.first()
+            db.session.add(User(
+                store_id=store.id,
+                username="operador",
+                name="Operador",
+                password_hash=generate_password_hash("senha-de-teste"),
+                role="operador",
+            ))
+            db.session.commit()
+
+        response = self.client.post("/api/auth/login", json={
+            "username": "operador", "password": "senha-de-teste"
+        })
+        token = response.get_json()["access_token"]
+        denied = self.client.get(
+            "/api/price-search?q=arroz",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(denied.status_code, 403)
+
     def test_price_search_normalizes_marketplace_results(self):
         token = self._token()
         upstream = MagicMock()
