@@ -87,24 +87,32 @@ def create_app(test_config=None):
             expires_in=28800,
         )
 
+    def authenticated_user():
+        """Load the principal from the database; JWT claims alone are not authoritative."""
+        user = db.session.get(User, get_jwt_identity())
+        if not user or not user.active:
+            return None
+        return user
+
     @app.get("/api/auth/me")
     @jwt_required()
     def me():
-        user = db.session.get(User, get_jwt_identity())
-        if not user or not user.active:
+        user = authenticated_user()
+        if not user:
             return jsonify(error="Sessão inválida."), 401
         return jsonify(user={"id": user.id, "username": user.username, "nome": user.name, "email": user.email,
                              "role": user.role, "store_id": user.store_id})
 
     def current_store_id():
-        from flask_jwt_extended import get_jwt
-        claims = get_jwt()
-        return claims.get("store_id")
+        user = authenticated_user()
+        return user.store_id if user else None
 
     @app.get("/api/price-search")
     @jwt_required()
     def price_search():
         """Search Mercado Livre listings through the authenticated backend."""
+        if not authenticated_user():
+            return jsonify(error="Sessão inválida."), 401
         query = str(request.args.get("q", "")).strip()
         if len(query) < 2:
             return jsonify(error="Informe ao menos 2 caracteres para pesquisar."), 400
@@ -161,7 +169,10 @@ def create_app(test_config=None):
     @app.get("/api/state")
     @jwt_required()
     def get_state():
-        row = StoreState.query.filter_by(store_id=current_store_id()).first()
+        store_id = current_store_id()
+        if not store_id:
+            return jsonify(error="Sessão inválida."), 401
+        row = StoreState.query.filter_by(store_id=store_id).first()
         return jsonify(state=row.payload if row else None, version=row.version if row else 0,
                        updated_at=row.updated_at.isoformat() if row else None)
 
@@ -171,9 +182,18 @@ def create_app(test_config=None):
         body = request.get_json(silent=True) or {}
         payload = body.get("state")
         expected = body.get("version")
-        if not isinstance(payload, dict) or not isinstance(expected, int) or expected < 0:
+        if (not isinstance(payload, dict) or not isinstance(expected, int)
+                or isinstance(expected, bool) or expected < 0):
             return jsonify(error="Envie state (objeto) e version (inteiro)."), 400
         store_id = current_store_id()
+        if not store_id:
+            return jsonify(error="Sessão inválida."), 401
+
+        # Lock the parent row too: unlike a missing StoreState row, the Store
+        # already exists, so PostgreSQL can serialize concurrent first writes.
+        store = Store.query.filter_by(id=store_id).with_for_update().first()
+        if not store:
+            return jsonify(error="Loja não encontrada."), 401
         row = StoreState.query.filter_by(store_id=store_id).with_for_update().first()
         current_version = row.version if row else 0
         if expected != current_version:
