@@ -12,8 +12,8 @@ class ApiTestCase(unittest.TestCase):
     def setUp(self):
         self.app = create_app({
             "TESTING": True,
-            "SECRET_KEY": "test-secret",
-            "JWT_SECRET_KEY": "test-jwt-secret",
+            "SECRET_KEY": "test-secret-for-gst-market-tests-32-bytes",
+            "JWT_SECRET_KEY": "test-jwt-secret-for-gst-market-tests-32-bytes",
             "SQLALCHEMY_DATABASE_URI": "sqlite://",
         })
         self.client = self.app.test_client()
