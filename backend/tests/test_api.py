@@ -1,6 +1,7 @@
 import json
 import unittest
 from unittest.mock import MagicMock, patch
+import os
 
 from werkzeug.security import generate_password_hash
 
@@ -42,6 +43,11 @@ class ApiTestCase(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 200)
         return response.get_json()["access_token"]
+
+    def test_production_requires_database_configuration(self):
+        with patch.dict(os.environ, {"APP_ENV": "production"}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "DATABASE_URL"):
+                create_app()
 
     def test_health_checks_database(self):
         response = self.client.get("/api/health")
