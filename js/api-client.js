@@ -88,9 +88,11 @@ window.gstApi = (function () {
         return true;
       }
 
-      // Servidor vazio → envia o state local como baseline inicial
-      queueStateSave(window.state?.get?.());
+      // Servidor vazio → envia o state local como baseline inicial.
+      // Liberar a fila antes de enfileirar; caso contrário o próprio guard
+      // bloqueia o primeiro envio.
       bootRestoreCompleted = true;
+      queueStateSave(window.state?.get?.());
       console.log('[GST API] Servidor sem estado — enviando baseline local.');
       return false;
     } catch (error) {
