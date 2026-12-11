@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <title>Pesquisa de Preço — GST Market</title>
+  <link rel="stylesheet" href="price-survey.css">
+</head>
+<body>
+  <header class="app-header">
+    <h1>Pesquisa de Preço</h1>
+    <span id="user-label" class="user-label"></span>
+  </header>
+
+  <main class="app-main">
+    <!-- =========================================================== -->
+    <!-- Aba 1: REGISTRAR cotação                                     -->
+    <!-- =========================================================== -->
+    <section id="tab-register" class="tab-content active">
+      <form id="price-form" novalidate>
+        <label for="city">Cidade onde você está</label>
+        <select id="city" name="observedCity" required>
+          <option value="">Selecione…</option>
+          <option value="Franca">Franca</option>
+          <option value="Ribeirão Preto">Ribeirão Preto</option>
+          <option value="__other__">Outra cidade…</option>
+        </select>
+        <input type="text" id="city-other" name="observedCityOther" placeholder="Digite a cidade" hidden>
+
+        <label for="source-type">Onde você observou?</label>
+        <select id="source-type" name="sourceType" required>
+          <option value="competitor">🏪 Concorrente (gôndola)</option>
+          <option value="own_store">🏬 Minha loja (PDV)</option>
+          <option value="supplier">🚚 Fornecedor / atacado</option>
+          <option value="market_survey">📋 Pesquisa de mercado</option>
+        </select>
+
+        <label for="establishment">Nome do estabelecimento</label>
+        <input type="text" id="establishment" name="source"
+               placeholder="Ex.: Assaí, Mercado do Zé, Atacadão"
+               maxlength="160" autocomplete="off">
+        <datalist id="establishment-suggestions"></datalist>
+
+        <label for="product">Produto</label>
+        <input type="text" id="product" name="productName"
+               placeholder="Ex.: Arroz Tio João 5kg"
+               maxlength="200" autocomplete="off" required>
+        <datalist id="product-suggestions"></datalist>
+
+        <label for="price">Preço (R$)</label>
+        <input type="number" id="price" name="price"
+               inputmode="decimal" step="0.01" min="0.01"
+               placeholder="0,00" required>
+
+        <label for="quantity">Quantidade / peso (opcional)</label>
+        <input type="text" id="quantity" name="quantity"
+               placeholder="Ex.: 5kg, 1L, 900g" maxlength="40">
+
+        <button type="submit" class="btn-primary" id="btn-submit">
+          ✓ Registrar cotação
+        </button>
+        <p id="form-feedback" class="feedback" role="status" aria-live="polite"></p>
+      </form>
+
+      <div class="quick-links">
+        <p class="quick-links-title">Consultar preço em outra fonte:</p>
+        <div class="quick-links-buttons">
+          <a id="link-ml" href="#" target="_blank" rel="noopener" class="btn-secondary">
+            ↗ Mercado Livre
+          </a>
+          <a id="link-google" href="#" target="_blank" rel="noopener" class="btn-secondary">
+            ↗ Google Shopping
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================== -->
+    <!-- Aba 2: CONSULTAR média por região                            -->
+    <!-- =========================================================== -->
+    <section id="tab-average" class="tab-content">
+      <div class="filters">
+        <label for="avg-product">Produto</label>
+        <input type="text" id="avg-product" placeholder="Ex.: arroz" maxlength="200" autocomplete="off">
+        <datalist id="avg-product-suggestions"></datalist>
+
+        <label for="avg-days">Últimos quantos dias?</label>
+        <select id="avg-days">
+          <option value="7">7 dias</option>
+          <option value="30" selected>30 dias</option>
+          <option value="90">90 dias</option>
+          <option value="365">1 ano</option>
+        </select>
+
+        <div class="chip-row">
+          <button type="button" class="chip active" data-region="Franca">Franca</button>
+          <button type="button" class="chip active" data-region="Ribeirão Preto">Ribeirão Preto</button>
+        </div>
+
+        <label for="avg-source-type">Considerar apenas</label>
+        <select id="avg-source-type">
+          <option value="">Todos os tipos</option>
+          <option value="competitor">Concorrentes</option>
+          <option value="own_store">Minha loja</option>
+          <option value="supplier">Fornecedores</option>
+          <option value="market_survey">Pesquisa de mercado</option>
+        </select>
+
+        <button type="button" class="btn-primary" id="btn-average">
+          📊 Consultar médias
+        </button>
+      </div>
+
+      <div id="average-results" class="results" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <!-- Barra de navegação inferior (mobile) -->
+  <nav class="tab-bar">
+    <button type="button" class="tab-btn active" data-tab="register">
+      <span class="tab-icon">✏️</span>
+      <span class="tab-label">Registrar</span>
+    </button>
+    <button type="button" class="tab-btn" data-tab="average">
+      <span class="tab-icon">📊</span>
+      <span class="tab-label">Médias</span>
+    </button>
+  </nav>
+
+  <script src="price-survey.js"></script>
+</body>
+</html>
