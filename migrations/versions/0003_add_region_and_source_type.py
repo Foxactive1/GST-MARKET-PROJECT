@@ -1,4 +1,4 @@
-"""add region + source_type columns to price_history and city to stores"""
+"""add region + source_type  columns to price_history and city to stores"""
 import sqlalchemy as sa
 from alembic import op
 
