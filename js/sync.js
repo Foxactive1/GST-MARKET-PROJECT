@@ -1,38 +1,94 @@
-// sync.js — offline-first para o GST Market
-// Estratégia: o PDV sempre salva no localStorage primeiro (funciona sem internet).
-// Quando há conexão, envia o snapshot para /api/sync/snapshot com controle de versão.
-// Conflito (409): mescla vendas por id, reaplica só as vendas novas locais no estoque remoto.
+// sync.js — GST Market: offline-first com IndexedDB
+// - O estado vive em memória (acesso síncrono para o app) e é gravado no IndexedDB a cada saveState().
+// - Quando há conexão, envia o snapshot para /api/sync/snapshot com controle de versão.
+// - Conflito (409): mescla vendas por id e reaplica só as vendas novas locais no estoque remoto.
+//
+// Uso:
+//   import { initSync, getState, saveState, bindBadge } from './sync.js';
+//   const state = await initSync();          // 1x na inicialização, ANTES de desenhar a tela
+//   ... saveState(state);                    // em vez de localStorage.setItem(...)
 
 const API = window.GST_API_URL || '';          // ex.: 'https://seu-backend.vercel.app'
-const STATE_KEY = 'gst_state';                 // AJUSTE: chave que o state.js já usa
-const META_KEY = 'gst_sync_meta';
+const LEGACY_STATE_KEY = 'gst_state';          // AJUSTE: chave antiga do localStorage (migração)
+const LEGACY_META_KEY = 'gst_sync_meta';
+const DB_NAME = 'gst-market';
+const STORE = 'kv';
 const DEBOUNCE_MS = 3000;
 const PERIODIC_MS = 60000;
 const MAX_BACKOFF_MS = 5 * 60000;
+const DEFAULT_META = { version: 0, dirty: false, lastSync: null, error: null };
 
+let db = null;                                 // null => fallback em localStorage
+let cache = { state: null, meta: { ...DEFAULT_META } };
+let rev = 0;                                   // contador de alterações locais
 let timer = null;
 let running = false;
 let failures = 0;
 
-// ---------- utilitários ----------
-const readJSON = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
-const getToken = () => (window.GST_GET_TOKEN ? window.GST_GET_TOKEN() : localStorage.getItem('gst_token'));
-const meta = () => readJSON(META_KEY, { version: 0, dirty: false, lastSync: null, error: null });
+// ---------- IndexedDB (sem bibliotecas) ----------
+const openDB = () => new Promise((resolve, reject) => {
+  const req = indexedDB.open(DB_NAME, 1);
+  req.onupgradeneeded = () => req.result.createObjectStore(STORE);
+  req.onsuccess = () => resolve(req.result);
+  req.onerror = () => reject(req.error);
+});
+
+const idbGet = (key) => new Promise((resolve, reject) => {
+  const r = db.transaction(STORE).objectStore(STORE).get(key);
+  r.onsuccess = () => resolve(r.result);
+  r.onerror = () => reject(r.error);
+});
+
+const idbSet = (key, value) => new Promise((resolve, reject) => {
+  const tx = db.transaction(STORE, 'readwrite');
+  tx.objectStore(STORE).put(value, key);
+  tx.oncomplete = resolve;
+  tx.onerror = tx.onabort = () => reject(tx.error);
+});
+
+const readLS = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
+
+function persist(key, value) {
+  if (db) {
+    // A transação é aberta de forma síncrona, então conclui mesmo se a aba fechar logo depois.
+    idbSet(key, value).catch((err) => {
+      const full = err?.name === 'QuotaExceededError';
+      cache.meta.error = { fatal: true, message: full ? 'Armazenamento do aparelho cheio.' : 'Falha ao salvar localmente.' };
+      emit();
+    });
+  } else {
+    try { localStorage.setItem(key === 'state' ? LEGACY_STATE_KEY : LEGACY_META_KEY, JSON.stringify(value)); } catch { /* cheio */ }
+  }
+}
+
+// ---------- estado e metadados ----------
+export const getState = () => cache.state;
+
+export function saveState(state) {
+  cache.state = state;
+  rev++;
+  persist('state', state);
+  markDirty();
+}
 
 function saveMeta(patch) {
-  localStorage.setItem(META_KEY, JSON.stringify({ ...meta(), ...patch }));
+  cache.meta = { ...cache.meta, ...patch };
+  persist('meta', cache.meta);
+  emit();
+}
+
+function emit() {
   window.dispatchEvent(new CustomEvent('gst:sync-status', { detail: getStatus() }));
 }
 
 export function getStatus() {
-  const m = meta();
+  const m = cache.meta;
   if (m.error?.fatal) return { state: 'error', ...m };
   if (!navigator.onLine) return { state: 'offline', ...m };
   return { state: m.dirty ? 'pending' : 'synced', ...m };
 }
 
-// Chame isto sempre que o estado local for salvo (1 linha no seu saveState).
-export function markDirty() {
+function markDirty() {
   saveMeta({ dirty: true, error: null });
   schedule(DEBOUNCE_MS);
 }
@@ -42,8 +98,36 @@ function schedule(ms) {
   timer = setTimeout(syncNow, ms);
 }
 
+// ---------- inicialização + migração do localStorage ----------
+async function initStore() {
+  try { db = await openDB(); } catch { db = null; }
+
+  if (db) {
+    cache.state = (await idbGet('state')) ?? null;
+    cache.meta = { ...DEFAULT_META, ...((await idbGet('meta')) ?? {}) };
+    if (!cache.state) await migrateLegacy();
+  } else {
+    cache.state = readLS(LEGACY_STATE_KEY);
+    cache.meta = { ...DEFAULT_META, ...(readLS(LEGACY_META_KEY) ?? {}) };
+  }
+  navigator.storage?.persist?.();               // pede ao navegador para não apagar o cache offline
+  return cache.state;
+}
+
+async function migrateLegacy() {
+  const old = readLS(LEGACY_STATE_KEY);
+  if (!old) return;
+  const oldMeta = readLS(LEGACY_META_KEY);
+  cache.state = old;
+  cache.meta = { ...DEFAULT_META, ...(oldMeta ?? {}), dirty: true };   // garante o 1º envio ao Neon
+  await idbSet('state', cache.state);
+  await idbSet('meta', cache.meta);
+  // A cópia antiga do localStorage é mantida por segurança; apague depois de validar.
+}
+
 // ---------- merge em caso de conflito ----------
 const byId = (arr = []) => new Map(arr.map((x) => [x.id, x]));
+const union = (a = [], b = []) => { const m = byId(a); for (const x of b) if (!m.has(x.id)) m.set(x.id, x); return [...m.values()]; };
 
 export function mergeStates(local, remote) {
   if (!remote) return local;
@@ -51,11 +135,9 @@ export function mergeStates(local, remote) {
   const remoteSales = byId(remote.sales);
   const newSales = (local.sales || []).filter((s) => !remoteSales.has(s.id));
 
-  // Produtos: base remota + produtos criados offline.
   const products = (remote.products || []).map((p) => ({ ...p }));
   const productById = byId(products);
   for (const p of local.products || []) if (!productById.has(p.id)) products.push(p);
-  // Reaplica no estoque remoto apenas as vendas novas deste dispositivo.
   for (const s of newSales) {
     for (const it of s.items || []) {
       const p = productById.get(it.id);
@@ -63,7 +145,6 @@ export function mergeStates(local, remote) {
     }
   }
 
-  // Clientes: base remota + novos; pontos/compras das vendas novas.
   const clients = (remote.clients || []).map((c) => ({ ...c }));
   const clientById = byId(clients);
   for (const c of local.clients || []) if (!clientById.has(c.id)) clients.push(c);
@@ -76,9 +157,7 @@ export function mergeStates(local, remote) {
     }
   }
 
-  const union = (a = [], b = []) => { const m = byId(a); for (const x of b) if (!m.has(x.id)) m.set(x.id, x); return [...m.values()]; };
-
-  // saldo: AJUSTE se o saldo do caixa tiver outra regra.
+  // AJUSTE se o saldo do caixa tiver outra regra.
   const cashDelta = newSales.filter((s) => s.payment === 'dinheiro').reduce((a, s) => a + s.total, 0);
 
   return {
@@ -97,28 +176,28 @@ export function mergeStates(local, remote) {
 }
 
 // ---------- sincronização ----------
+const getToken = () => (window.GST_GET_TOKEN ? window.GST_GET_TOKEN() : localStorage.getItem('gst_token'));
+
 export async function syncNow() {
-  if (running || !navigator.onLine || !meta().dirty) return;
+  if (running || !navigator.onLine || !cache.meta.dirty || !cache.state) return;
   if (!getToken()) return window.dispatchEvent(new Event('gst:auth-required'));
 
-  let raw = localStorage.getItem(STATE_KEY);
-  if (!raw) return;
   running = true;
-
+  let sentRev = rev;
   try {
-    let state = JSON.parse(raw);
+    let state = JSON.parse(JSON.stringify(cache.state));   // cópia: o app pode editar durante o envio
+
     for (let attempt = 0; attempt < 2; attempt++) {
       const res = await fetch(`${API}/api/sync/snapshot`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
-        body: JSON.stringify({ state, version: meta().version }),
+        body: JSON.stringify({ state, version: cache.meta.version }),
       });
       const data = await res.json().catch(() => ({}));
 
       if (res.ok) {
         failures = 0;
-        // Se o usuário vendeu durante o envio, continua pendente.
-        const changed = localStorage.getItem(STATE_KEY) !== raw;
+        const changed = rev !== sentRev;                   // vendeu durante o envio => segue pendente
         saveMeta({ version: data.version, lastSync: data.updated_at, dirty: changed, error: null });
         if (changed) schedule(DEBOUNCE_MS);
         return;
@@ -126,10 +205,11 @@ export async function syncNow() {
 
       if (res.status === 409 && data.code === 'VERSION_CONFLICT') {
         state = mergeStates(state, data.state);
-        raw = JSON.stringify(state);
-        localStorage.setItem(STATE_KEY, raw);
+        cache.state = state;
+        persist('state', state);
+        sentRev = ++rev;
         saveMeta({ version: data.version });
-        continue;                                // tenta de novo com a versão atual
+        continue;                                          // tenta de novo com a versão atual
       }
 
       if (res.status === 401) {
@@ -137,9 +217,9 @@ export async function syncNow() {
         return;
       }
 
-      if (res.status >= 500) throw new Error('server');          // transitório → backoff
+      if (res.status >= 500) throw new Error('server');         // transitório => backoff
 
-      // 400/403/409 (ex.: código de barras duplicado): não adianta repetir.
+      // 400/403/409 de regra de negócio (ex.: código de barras duplicado): não repete.
       saveMeta({ error: { fatal: true, code: data.code, message: data.error || `HTTP ${res.status}` } });
       return;
     }
@@ -152,15 +232,17 @@ export async function syncNow() {
   }
 }
 
-// Novo dispositivo / cache limpo: baixa o estado do servidor.
-export async function pullIfEmpty() {
-  if (localStorage.getItem(STATE_KEY) || !navigator.onLine || !getToken()) return;
+// Aparelho novo ou cache limpo: baixa o estado do servidor.
+async function pullIfEmpty() {
+  if (cache.state || !navigator.onLine || !getToken()) return;
   try {
     const res = await fetch(`${API}/api/state`, { headers: { Authorization: `Bearer ${getToken()}` } });
     const data = await res.json();
     if (res.ok && data.state) {
-      localStorage.setItem(STATE_KEY, JSON.stringify(data.state));
+      cache.state = data.state;
+      persist('state', data.state);
       saveMeta({ version: data.version, dirty: false, error: null });
+      window.dispatchEvent(new Event('gst:state-restored'));   // o app pode redesenhar a tela
     }
   } catch { /* offline: segue vazio */ }
 }
@@ -173,12 +255,13 @@ export function bindBadge(el) {
   render();
 }
 
-export function initSync() {
-  window.addEventListener('online', () => { saveMeta({}); syncNow(); });
-  window.addEventListener('offline', () => saveMeta({}));
+export async function initSync() {
+  const state = await initStore();
+  window.addEventListener('online', () => { emit(); syncNow(); });
+  window.addEventListener('offline', emit);
   window.addEventListener('gst:logged-in', () => { pullIfEmpty().then(syncNow); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) syncNow(); });
   setInterval(syncNow, PERIODIC_MS);
-  navigator.storage?.persist?.();                // pede ao navegador não apagar o cache offline
   pullIfEmpty().then(syncNow);
+  return state;
 }
