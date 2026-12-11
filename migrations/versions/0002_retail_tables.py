@@ -15,7 +15,7 @@ from sqlalchemy import inspect
 
 # IMPORTANTE: o revision é o identificador único desta migration.
 # O arquivo pode ter qualquer nome, mas este valor precisa ser único.
-revision = "add_region_cols"
+revision = "0002_retail_tables"
 
 # IMPORTANTE: precisa apontar para o revision da migration ANTERIOR.
 # No seu caso, provavelmente é o revision interno de 0002_retail_tables.
