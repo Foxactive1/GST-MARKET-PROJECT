@@ -2,6 +2,13 @@
  * Módulo de Autenticação
  * Gerencia login, logout e proteção de rotas.
  * Integrado com utils.js (toasts) e commands.js (registro de comando opcional)
+ *
+ * Alterações (offline-first):
+ * - restoreSession: quando /auth/me falha por rede, restaura em modo offline
+ *   (restoreState({ offline: true })) sem fazer uma 2ª chamada de rede.
+ * - logout: pede confirmação se estiver sem internet (não dá para entrar offline).
+ * - "Manter-me conectado" vem marcado: com sessionStorage, fechar o navegador
+ *   exige novo login, e o login só funciona online.
  */
 window.auth = (function() {
     const AUTH_KEY = 'supermercado_auth';
@@ -73,8 +80,9 @@ window.auth = (function() {
             return true;
         } catch (error) {
             if (!error.status) {
-                // Inicializa o sincronizador em modo offline sem substituir o backup local.
-                try { await window.gstApi.restoreState(); }
+                // Sem rede (ou servidor fora do ar): o /auth/me já falhou, então não repete
+                // a chamada. Só inicializa o sincronizador em modo offline, sem tocar no backup local.
+                try { await window.gstApi.restoreState({ offline: true }); }
                 catch (restoreError) {
                     console.warn('[Auth] Restauração offline adiada:', restoreError.message);
                 }
@@ -90,6 +98,11 @@ window.auth = (function() {
     }
 
     function logout() {
+        // Sem internet não é possível entrar de novo (o login valida no servidor).
+        if (!navigator.onLine && !confirm('Você está sem internet. Se sair agora, só conseguirá entrar novamente quando houver conexão. Sair mesmo assim?')) {
+            return;
+        }
+
         localStorage.removeItem(AUTH_KEY);
         sessionStorage.removeItem(AUTH_KEY);
         window.gstApi?.clearSession?.();
@@ -144,8 +157,8 @@ window.auth = (function() {
                                     </div>
                                 </div>
                                 <div class="mb-3 form-check">
-                                    <input type="checkbox" class="form-check-input" id="rememberMe">
-                                    <label class="form-check-label" for="rememberMe">Manter-me conectado</label>
+                                    <input type="checkbox" class="form-check-input" id="rememberMe" checked>
+                                    <label class="form-check-label" for="rememberMe">Manter-me conectado (recomendado para o caixa funcionar offline)</label>
                                 </div>
                                 <div class="d-grid gap-2">
                                     <button type="submit" class="btn btn-primary btn-lg" id="loginBtn">
