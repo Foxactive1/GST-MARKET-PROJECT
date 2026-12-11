@@ -16,8 +16,6 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote_plus, urlencode
 from urllib.request import Request as UrlRequest, urlopen
 
-from .resources import resources as resources_bp
-app.register_blueprint(resources_bp)
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 from flask_cors import CORS
@@ -93,6 +91,11 @@ def create_app(test_config=None):
     db.init_app(app)
     migrate.init_app(app, db)
     jwt.init_app(app)
+
+    # Importar e registrar blueprints somente após inicializar db evita ciclo
+    # backend -> resources -> backend.db durante o carregamento do pacote.
+    from .resources import resources as resources_bp
+    app.register_blueprint(resources_bp)
 
     raw_origins = os.getenv("CORS_ORIGINS", "")
     origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
