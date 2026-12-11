@@ -140,14 +140,15 @@ class ApiTestCase(unittest.TestCase):
                     headers={"Authorization": f"Bearer {token}"},
                 )
 
-        self.assertEqual(response.status_code, 502)
+        # O endpoint degrada falhas upstream para HTTP 200 + warning acionável.
+        self.assertEqual(response.status_code, 200)
         result = response.get_json()
         self.assertEqual(result["provider_status"], 403)
         self.assertEqual(result["code"], "PA_UNAUTHORIZED_RESULT_FROM_POLICIES")
         self.assertEqual(result["blocked_by"], "PolicyAgent")
         self.assertEqual(result["request_id"], "request-123")
         self.assertNotIn("secret-token", response.get_data(as_text=True))
-        self.assertIn("política de autorização", result["error"])
+        self.assertIn("política de autorização", result["warning"])
 
     def test_mercadolivre_diagnostics_are_admin_only_and_sanitize_user_profile(self):
         from io import BytesIO
@@ -357,6 +358,66 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(stale.status_code, 409)
         self.assertEqual(stale.get_json()["code"], "VERSION_CONFLICT")
         self.assertEqual(stale.get_json()["state"]["clients"][0]["nome"], "Ana")
+
+
+    def test_relational_snapshot_sync_persists_entities_and_is_idempotent(self):
+        token = self._token()
+        headers = {"Authorization": f"Bearer {token}"}
+        snapshot = {
+            "suppliers": [{"id": "supplier-001", "nome": "Fornecedor Central",
+                           "cnpj": "12345678000199", "fone": "16999990000"}],
+            "clients": [{"id": "client-001", "nome": "Ana Teste",
+                         "cpf": "12345678901", "fone": "16988887777",
+                         "fid": "FID-ANA01", "points": 12, "totalPurchases": 75.50}],
+            "products": [{"id": "product-001", "nome": "Arroz 5kg",
+                          "code": "789000000001", "preco": 25.90, "cost": 18.00,
+                          "qtd": 10, "min_stock": 2, "supplierId": "supplier-001"}],
+            "sales": [{"id": "sale-001", "clientId": "client-001",
+                       "date": "2026-12-11T12:00:00Z", "subtotal": 25.90,
+                       "total": 25.90, "payment": "dinheiro",
+                       "items": [{"productId": "product-001", "nome": "Arroz 5kg",
+                                  "qty": 1, "preco": 25.90, "subtotal": 25.90}]}],
+        }
+
+        first = self.client.put("/api/sync/snapshot", headers=headers,
+                                json={"state": snapshot, "version": 0})
+        self.assertEqual(first.status_code, 200, first.get_json())
+        self.assertEqual(first.get_json()["version"], 1)
+        self.assertEqual(first.get_json()["relational"]["products"], 1)
+
+        second = self.client.put("/api/sync/snapshot", headers=headers,
+                                 json={"state": snapshot, "version": 1})
+        self.assertEqual(second.status_code, 200, second.get_json())
+        self.assertEqual(second.get_json()["version"], 2)
+
+        from backend.models import Client, Inventory, Product, Sale, SaleItem, Supplier, StoreState
+        with self.app.app_context():
+            self.assertEqual(Supplier.query.count(), 1)
+            self.assertEqual(Client.query.count(), 1)
+            self.assertEqual(Product.query.count(), 1)
+            self.assertEqual(Inventory.query.count(), 1)
+            self.assertEqual(Sale.query.count(), 1)
+            self.assertEqual(SaleItem.query.count(), 1)
+            self.assertEqual(StoreState.query.count(), 1)
+            self.assertEqual(float(Inventory.query.first().quantity), 10.0)
+            self.assertEqual(StoreState.query.first().payload["sales"][0]["id"], "sale-001")
+
+    def test_relational_snapshot_sync_rejects_duplicate_product_code_without_partial_commit(self):
+        token = self._token()
+        headers = {"Authorization": f"Bearer {token}"}
+        snapshot = {"products": [
+            {"id": "product-a", "nome": "Produto A", "code": "DUPLICADO", "preco": 1, "qtd": 1},
+            {"id": "product-b", "nome": "Produto B", "code": "DUPLICADO", "preco": 1, "qtd": 1},
+        ]}
+        response = self.client.put("/api/sync/snapshot", headers=headers,
+                                   json={"state": snapshot, "version": 0})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.get_json()["code"], "DUPLICATE_PRODUCT_CODE")
+
+        from backend.models import Product, StoreState
+        with self.app.app_context():
+            self.assertEqual(Product.query.count(), 0)
+            self.assertEqual(StoreState.query.count(), 0)
 
 
 if __name__ == "__main__":

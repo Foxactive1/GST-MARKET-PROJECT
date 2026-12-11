@@ -16,8 +16,6 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote_plus, urlencode
 from urllib.request import Request as UrlRequest, urlopen
 
-from .resources import resources as resources_bp
-app.register_blueprint(resources_bp)
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 from flask_cors import CORS
@@ -94,6 +92,11 @@ def create_app(test_config=None):
     migrate.init_app(app, db)
     jwt.init_app(app)
 
+    # Importar e registrar blueprints somente após inicializar db evita ciclo
+    # backend -> resources -> backend.db durante o carregamento do pacote.
+    from .resources import resources as resources_bp
+    app.register_blueprint(resources_bp)
+
     raw_origins = os.getenv("CORS_ORIGINS", "")
     origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
     if production and not origins:
@@ -159,6 +162,340 @@ def create_app(test_config=None):
     def current_store_id():
         user = authenticated_user()
         return user.store_id if user else None
+
+    # -----------------------------------------------------------------------
+    # Offline-first relational snapshot sync
+    # -----------------------------------------------------------------------
+    @app.put("/api/sync/snapshot")
+    @jwt_required()
+    def sync_relational_snapshot():
+        """Importa o snapshot local nas tabelas relacionais sem apagar o backup JSON.
+
+        O snapshot é aplicado em uma única transação. IDs do frontend são
+        preservados para que reenvios sejam idempotentes.
+        """
+        from datetime import date
+        from .models import (
+            CashierSession, Client, FidelityConfig, Inventory, Product,
+            Sale, SaleItem, Supplier,
+        )
+
+        class SyncError(Exception):
+            def __init__(self, message, status=400, code="SYNC_VALIDATION_ERROR"):
+                self.message = message
+                self.status = status
+                self.code = code
+
+        def as_decimal(value, field, scale="0.01", default=None):
+            if value is None or value == "":
+                return default
+            try:
+                result = Decimal(str(value)).quantize(Decimal(scale), rounding=ROUND_HALF_UP)
+            except (InvalidOperation, TypeError, ValueError):
+                raise SyncError(f"Valor inválido no campo {field}.")
+            if not result.is_finite():
+                raise SyncError(f"Valor não finito no campo {field}.")
+            return result
+
+        def as_datetime(value, field):
+            if not value:
+                return datetime.now(timezone.utc)
+            try:
+                parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+                return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+            except (TypeError, ValueError):
+                raise SyncError(f"Data inválida no campo {field}.")
+
+        def as_date(value, field):
+            if not value:
+                return None
+            try:
+                return date.fromisoformat(str(value)[:10])
+            except (TypeError, ValueError):
+                raise SyncError(f"Data inválida no campo {field}.")
+
+        body = request.get_json(silent=True) or {}
+        payload = body.get("state")
+        expected = body.get("version")
+        if not isinstance(payload, dict):
+            return jsonify(error="Envie state como objeto JSON."), 400
+        if not isinstance(expected, int) or isinstance(expected, bool) or expected < 0:
+            return jsonify(error="Envie version como inteiro não negativo."), 400
+
+        user = authenticated_user()
+        if not user:
+            return jsonify(error="Sessão inválida."), 401
+        store_id = user.store_id
+
+        try:
+            store = Store.query.filter_by(id=store_id).with_for_update().first()
+            if not store:
+                raise SyncError("Loja não encontrada.", 401, "STORE_NOT_FOUND")
+            state_row = StoreState.query.filter_by(store_id=store_id).with_for_update().first()
+            current_version = state_row.version if state_row else 0
+            if expected != current_version:
+                remote_state = state_row.payload if state_row else None
+                db.session.rollback()
+                return jsonify(
+                    error="O estado remoto foi alterado em outra sessão.",
+                    code="VERSION_CONFLICT", version=current_version,
+                    state=remote_state,
+                ), 409
+
+            suppliers = payload.get("suppliers") or []
+            clients = payload.get("clients") or []
+            products = payload.get("products") or []
+            sales = payload.get("sales") or []
+            for name, rows in (("suppliers", suppliers), ("clients", clients),
+                               ("products", products), ("sales", sales)):
+                if not isinstance(rows, list):
+                    raise SyncError(f"A seção {name} precisa ser uma lista.")
+                if len(rows) > 10000:
+                    raise SyncError(f"A seção {name} excede o limite de 10.000 registros.")
+
+            # 1. Fornecedores: primeiro, pois produtos podem referenciá-los.
+            for item in suppliers:
+                if not isinstance(item, dict):
+                    raise SyncError("Fornecedor inválido no snapshot.")
+                record_id = str(item.get("id") or "").strip()
+                nome = str(item.get("nome") or "").strip()
+                if not record_id or not nome:
+                    raise SyncError("Fornecedor precisa de id e nome.")
+                row = Supplier.query.filter_by(id=record_id, store_id=store_id).first()
+                if not row:
+                    row = Supplier(id=record_id, store_id=store_id, nome=nome)
+                    db.session.add(row)
+                row.nome = nome[:160]
+                row.cnpj = str(item.get("cnpj") or "").strip() or None
+                row.phone = str(item.get("phone") or item.get("fone") or "").strip() or None
+                row.email = str(item.get("email") or "").strip() or None
+                row.address = str(item.get("address") or item.get("endereco") or "").strip() or None
+                row.active = bool(item.get("active", True))
+                row.raw_data = item
+
+            db.session.flush()
+
+            # 2. Clientes.
+            for item in clients:
+                if not isinstance(item, dict):
+                    raise SyncError("Cliente inválido no snapshot.")
+                record_id = str(item.get("id") or "").strip()
+                nome = str(item.get("nome") or item.get("name") or "").strip()
+                if not record_id or not nome:
+                    raise SyncError("Cliente precisa de id e nome.")
+                row = Client.query.filter_by(id=record_id, store_id=store_id).first()
+                if not row:
+                    row = Client(id=record_id, store_id=store_id, nome=nome)
+                    db.session.add(row)
+                row.nome = nome[:160]
+                row.cpf = str(item.get("cpf") or "").strip() or None
+                row.phone = str(item.get("phone") or item.get("fone") or item.get("telefone") or "").strip() or None
+                row.email = str(item.get("email") or "").strip() or None
+                row.birth_date = as_date(item.get("birthDate") or item.get("birth_date"), "clients.birthDate")
+                row.fidelity_code = str(item.get("fid") or item.get("fidelity_code") or "").strip() or None
+                row.points = int(item.get("points") or 0)
+                row.total_purchases = as_decimal(
+                    item.get("totalPurchases", item.get("total_purchases", 0)),
+                    "clients.totalPurchases", default=Decimal("0.00")
+                )
+                row.active = bool(item.get("active", True))
+                row.raw_data = item
+
+            # Configuração de fidelidade (os lançamentos individuais serão
+            # reconciliados por eventos de venda em uma etapa complementar).
+            fidelity = payload.get("fidelity")
+            if isinstance(fidelity, dict):
+                config = FidelityConfig.query.filter_by(store_id=store_id).first()
+                if not config:
+                    config = FidelityConfig(store_id=store_id)
+                    db.session.add(config)
+                config.enabled = bool(fidelity.get("enabled", True))
+                config.points_rate = as_decimal(fidelity.get("rate", fidelity.get("points_rate", 1)),
+                                                "fidelity.rate", "0.0001", Decimal("1.0000"))
+                config.signup_bonus = int(fidelity.get("bonus", fidelity.get("signup_bonus", 0)) or 0)
+                config.discount_points = int(fidelity.get("discountPoints", fidelity.get("discount_points", 100)) or 100)
+                config.discount_value = as_decimal(
+                    fidelity.get("discountValue", fidelity.get("discount_value", 5)),
+                    "fidelity.discountValue", default=Decimal("5.00")
+                )
+                config.expiry_days = int(fidelity.get("expiryDays", fidelity.get("expiry_days", 365)) or 365)
+                config.birthday_bonus = bool(fidelity.get("birthdayBonus", fidelity.get("birthday_bonus", False)))
+                config.first_purchase_bonus = bool(fidelity.get("firstPurchaseBonus", fidelity.get("first_purchase_bonus", False)))
+
+            db.session.flush()
+
+            # 3. Produtos e estoque. products.qtd e inventory.quantity são
+            # mantidos sincronizados durante a transição de fonte de verdade.
+            for item in products:
+                if not isinstance(item, dict):
+                    raise SyncError("Produto inválido no snapshot.")
+                record_id = str(item.get("id") or "").strip()
+                nome = str(item.get("nome") or item.get("name") or "").strip()
+                if not record_id or not nome:
+                    raise SyncError("Produto precisa de id e nome.")
+                code = str(item.get("code") or item.get("codigo") or "").strip() or None
+                if code:
+                    duplicate = Product.query.filter(
+                        Product.store_id == store_id,
+                        Product.code == code,
+                        Product.id != record_id,
+                    ).first()
+                    if duplicate:
+                        raise SyncError(
+                            f"Código de barras duplicado ({code}) nos produtos "
+                            f"{duplicate.id} e {record_id}. Corrija a duplicidade antes de sincronizar.",
+                            409, "DUPLICATE_PRODUCT_CODE"
+                        )
+                supplier_id = str(item.get("supplierId") or item.get("supplier_id") or "").strip() or None
+                if supplier_id and not Supplier.query.filter_by(id=supplier_id, store_id=store_id).first():
+                    raise SyncError(f"Fornecedores do produto {record_id} não encontrado nesta loja.")
+                category_id = str(item.get("category_id") or "").strip() or None
+                if category_id:
+                    from .models import Category
+                    if not Category.query.filter_by(id=category_id, store_id=store_id).first():
+                        category_id = None
+                quantity = as_decimal(item.get("qtd", item.get("quantity", 0)), "products.qtd", "0.001", Decimal("0.000"))
+                row = Product.query.filter_by(id=record_id, store_id=store_id).first()
+                if not row:
+                    row = Product(id=record_id, store_id=store_id, nome=nome)
+                    db.session.add(row)
+                row.code = code
+                row.nome = nome[:200]
+                row.categoria = str(item.get("categoria") or item.get("category") or "").strip() or None
+                row.category_id = category_id
+                row.unit = str(item.get("unit") or "UN").strip()[:20]
+                row.preco = as_decimal(item.get("preco", item.get("price", 0)), "products.preco", default=Decimal("0.00"))
+                row.cost = as_decimal(item.get("cost"), "products.cost")
+                row.qtd = quantity
+                row.min_stock = as_decimal(item.get("min_stock", item.get("minStock", 0)), "products.min_stock", "0.001", Decimal("0.000"))
+                row.max_stock = as_decimal(item.get("max_stock", item.get("maxStock")), "products.max_stock", "0.001")
+                row.supplier_id = supplier_id
+                row.expires_on = as_date(item.get("expires_on") or item.get("expiryDate"), "products.expires_on")
+                row.sold = as_decimal(item.get("sold", 0), "products.sold", "0.001", Decimal("0.000"))
+                row.active = bool(item.get("active", True))
+                row.raw_data = item
+                inventory = db.session.get(Inventory, (store_id, record_id))
+                if not inventory:
+                    inventory = Inventory(store_id=store_id, product_id=record_id)
+                    db.session.add(inventory)
+                inventory.quantity = quantity
+                inventory.min_stock = row.min_stock
+
+            db.session.flush()
+
+            # 4. Sessão atual do caixa, quando disponível. Referências antigas
+            # que não tenham sessão correspondente permanecem em raw_data.
+            cashier_data = payload.get("pdvSession")
+            cashier_id = None
+            if isinstance(cashier_data, dict):
+                cashier_id = str(cashier_data.get("id") or cashier_data.get("sessionId") or "").strip() or None
+                if cashier_id:
+                    cashier = CashierSession.query.filter_by(id=cashier_id, store_id=store_id).first()
+                    if not cashier:
+                        cashier = CashierSession(id=cashier_id, store_id=store_id)
+                        db.session.add(cashier)
+                    cashier.operator_name = str(cashier_data.get("operatorName") or cashier_data.get("operator") or "")[:160] or None
+                    cashier.opening_balance = as_decimal(cashier_data.get("openingBalance", 0), "pdvSession.openingBalance", default=Decimal("0.00"))
+                    cashier.total_sales = as_decimal(cashier_data.get("totalSales", 0), "pdvSession.totalSales", default=Decimal("0.00"))
+                    cashier.sales_count = int(cashier_data.get("salesCount") or 0)
+                    cashier.status = str(cashier_data.get("status") or "aberto")[:20]
+                    cashier.opened_at = as_datetime(cashier_data.get("openedAt"), "pdvSession.openedAt")
+                    cashier.raw_data = cashier_data
+
+            db.session.flush()
+
+            # 5. Vendas e itens. Reenvios atualizam a venda e substituem seus
+            # itens na mesma transação, evitando duplicação após retry offline.
+            # SQLite não aplica autoincremento a BIGINT PRIMARY KEY; IDs
+            # explícitos neste dialeto mantêm a suíte de testes equivalente.
+            next_sqlite_item_id = (db.session.query(func.max(SaleItem.id)).scalar() or 0) + 1
+            for item in sales:
+                if not isinstance(item, dict):
+                    raise SyncError("Venda inválida no snapshot.")
+                sale_id = str(item.get("id") or "").strip()
+                if not sale_id:
+                    raise SyncError("Venda sem identificador.")
+                client_id = str(item.get("clientId") or item.get("client_id") or "").strip() or None
+                if client_id and not Client.query.filter_by(id=client_id, store_id=store_id).first():
+                    client_id = None
+                requested_cashier = str(item.get("cashierSession") or item.get("cashier_session_id") or "").strip() or None
+                if requested_cashier and not CashierSession.query.filter_by(id=requested_cashier, store_id=store_id).first():
+                    requested_cashier = cashier_id if cashier_id and CashierSession.query.filter_by(id=cashier_id, store_id=store_id).first() else None
+                sale = Sale.query.filter_by(id=sale_id, store_id=store_id).first()
+                if not sale:
+                    sale = Sale(id=sale_id, store_id=store_id)
+                    db.session.add(sale)
+                sale.client_id = client_id
+                sale.cashier_session_id = requested_cashier
+                sale.operator_name = str(item.get("operatorName") or item.get("operator") or "")[:160] or None
+                sale.sold_at = as_datetime(item.get("date") or item.get("sold_at"), "sales.date")
+                sale.subtotal = as_decimal(item.get("subtotal", item.get("total", 0)), "sales.subtotal", default=Decimal("0.00"))
+                sale.discount = as_decimal(item.get("discount", 0), "sales.discount", default=Decimal("0.00"))
+                sale.total = as_decimal(item.get("total", 0), "sales.total", default=Decimal("0.00"))
+                sale.payment_method = str(item.get("payment") or item.get("payment_method") or "")[:40] or None
+                sale.amount_paid = as_decimal(item.get("amountPaid", item.get("amount_paid")), "sales.amountPaid")
+                sale.change_amount = as_decimal(item.get("change", item.get("change_amount")), "sales.change")
+                sale.status = str(item.get("status") or "concluida")[:20]
+                sale.notes = str(item.get("notes") or "") or None
+                sale.raw_data = item
+                db.session.flush()
+
+                SaleItem.query.filter_by(store_id=store_id, sale_id=sale_id).delete(synchronize_session=False)
+                sale_items = item.get("items") or []
+                if not isinstance(sale_items, list):
+                    raise SyncError(f"Itens da venda {sale_id} precisam ser uma lista.")
+                for line in sale_items:
+                    if not isinstance(line, dict):
+                        raise SyncError(f"Item inválido na venda {sale_id}.")
+                    product_id = str(line.get("productId") or line.get("product_id") or line.get("id") or "").strip() or None
+                    if product_id and not Product.query.filter_by(id=product_id, store_id=store_id).first():
+                        product_id = None
+                    qty = as_decimal(line.get("qty", line.get("quantity", 0)), "sale_items.quantity", "0.001")
+                    unit_price = as_decimal(line.get("preco", line.get("unit_price", line.get("price", 0))), "sale_items.unit_price")
+                    line_total = as_decimal(line.get("subtotal", line.get("line_total", qty * unit_price)), "sale_items.line_total")
+                    product = Product.query.filter_by(id=product_id, store_id=store_id).first() if product_id else None
+                    sale_item = SaleItem(
+                        store_id=store_id, sale_id=sale_id, product_id=product_id,
+                        product_name=str(line.get("nome") or line.get("name") or (product.nome if product else "Produto não identificado"))[:200],
+                        product_code=str(line.get("code") or line.get("codigo") or (product.code if product else ""))[:80] or None,
+                        quantity=qty, unit_price=unit_price,
+                        discount=as_decimal(line.get("discount", 0), "sale_items.discount", default=Decimal("0.00")),
+                        line_total=line_total, raw_data=line,
+                    )
+                    if db.engine.dialect.name == "sqlite":
+                        sale_item.id = next_sqlite_item_id
+                        next_sqlite_item_id += 1
+                    db.session.add(sale_item)
+
+            # O JSON é mantido como backup remoto na mesma transação das tabelas.
+            if state_row:
+                state_row.payload = payload
+                state_row.version += 1
+            else:
+                state_row = StoreState(store_id=store_id, payload=payload, version=1)
+                db.session.add(state_row)
+
+            db.session.commit()
+            pending_sections = [
+                key for key in ("pedidos", "purchaseOrders", "priceHistory", "fidelityTransactions")
+                if payload.get(key)
+            ]
+            return jsonify(
+                version=state_row.version,
+                updated_at=state_row.updated_at.isoformat(),
+                relational={"suppliers": len(suppliers), "clients": len(clients),
+                            "products": len(products), "sales": len(sales)},
+                pending_sections=pending_sections,
+                backup="store_state",
+            ), 200
+        except SyncError as error:
+            db.session.rollback()
+            return jsonify(error=error.message, code=error.code), error.status
+        except Exception:
+            db.session.rollback()
+            app.logger.exception("Relational snapshot sync failed")
+            return jsonify(error="Falha ao sincronizar snapshot relacional. O backup local foi preservado.",
+                           code="RELATIONAL_SYNC_FAILED"), 500
 
     # -----------------------------------------------------------------------
     # Mercado Livre (compatibilidade) — degrada graciosamente sem token

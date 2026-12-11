@@ -2,6 +2,8 @@ window.gstApi = (function () {
   'use strict';
 
   const AUTH_KEY = 'supermercado_auth';
+  const DIRTY_KEY = 'gst-market-relational-sync-pending';
+  const CONFLICT_KEY = 'gst-market-relational-sync-conflict';
   let version = 0;
   let saveTimer = null;
   let lastConflictToast = false;
@@ -67,8 +69,29 @@ window.gstApi = (function () {
   // salvando (offline-first) e sincronizar quando a conexão voltar.
   async function restoreState() {
     try {
+      const localPending = localStorage.getItem(DIRTY_KEY) === '1';
+      const localSnapshot = window.state?.get?.();
       const result = await request('/state');
       version = Number.isInteger(result.version) ? result.version : 0;
+
+      // Um conflito entre dispositivos exige reconciliação explícita. Nunca
+      // use a versão remota recém-lida para forçar um snapshot local antigo.
+      if (localStorage.getItem(CONFLICT_KEY) === '1') {
+        bootRestoreCompleted = true;
+        window.utils?.showToast?.(
+          'Sincronização pausada por conflito entre dispositivos. O backup local foi preservado; reconcilie antes de reenviar.',
+          'warning'
+        );
+        return false;
+      }
+
+      // Se há alterações locais ainda não confirmadas, não descarte o backup
+      // sobrescrevendo-o com um snapshot remoto mais antigo.
+      if (localPending && localSnapshot) {
+        bootRestoreCompleted = true;
+        await saveSnapshot(localSnapshot);
+        return true;
+      }
 
       if (result.state && window.state?.replaceFromServer) {
         window.state.replaceFromServer(result.state);
@@ -77,9 +100,11 @@ window.gstApi = (function () {
         return true;
       }
 
-      // Servidor vazio → envia o state local como baseline inicial
-      queueStateSave(window.state?.get?.());
+      // Servidor vazio → envia o state local como baseline inicial.
+      // Liberar a fila antes de enfileirar; caso contrário o próprio guard
+      // bloqueia o primeiro envio.
       bootRestoreCompleted = true;
+      queueStateSave(window.state?.get?.());
       console.log('[GST API] Servidor sem estado — enviando baseline local.');
       return false;
     } catch (error) {
@@ -102,7 +127,14 @@ window.gstApi = (function () {
       console.warn('[GST API] Save bloqueado — restoreState ainda não concluiu.');
       return;
     }
+    if (localStorage.getItem(CONFLICT_KEY) === '1') {
+      console.warn('[GST API] Save bloqueado — conflito requer reconciliação.');
+      return;
+    }
 
+    // O localStorage continua sendo o backup offline. A marca só é removida
+    // após confirmação do endpoint relacional no servidor.
+    localStorage.setItem(DIRTY_KEY, '1');
     const snapshot = JSON.parse(JSON.stringify(state));
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
@@ -113,18 +145,28 @@ window.gstApi = (function () {
 
   async function saveSnapshot(snapshot) {
     try {
-      const result = await request('/state', {
+      const result = await request('/sync/snapshot', {
         method: 'PUT',
         body: JSON.stringify({ state: snapshot, version })
       });
-      version = result.version;
+      version = Number.isInteger(result.version) ? result.version : version;
+      const pendingSections = Array.isArray(result.pending_sections) ? result.pending_sections : [];
+      if (pendingSections.length === 0) {
+        localStorage.removeItem(DIRTY_KEY);
+      } else {
+        localStorage.setItem(DIRTY_KEY, '1');
+        window.utils?.showToast?.(
+          'Backup sincronizado, mas há módulos aguardando integração relacional: ' + pendingSections.join(', '),
+          'warning'
+        );
+      }
       lastConflictToast = false;
     } catch (error) {
-      if (error.status === 409) {
-        version = Number.isInteger(error.version) ? error.version : version;
+      if (error.status === 409 && error.code === 'VERSION_CONFLICT') {
+        localStorage.setItem(CONFLICT_KEY, '1');
         if (!lastConflictToast) {
           window.utils?.showToast?.(
-            'Os dados foram alterados em outra sessão. Recarregue antes de continuar.',
+            'Há alterações locais pendentes e o servidor foi atualizado em outra sessão. O backup local foi preservado; sincronização requer reconciliação.',
             'warning'
           );
           lastConflictToast = true;
@@ -132,12 +174,15 @@ window.gstApi = (function () {
         return;
       }
       console.warn('[GST API] Sincronização pendente:', error.message);
+      if (error.status === 409 && error.code !== 'VERSION_CONFLICT') {
+        window.utils?.showToast?.(error.message, 'warning');
+      }
     }
   }
 
   function clearSession() {
     version = 0;
-    bootRestoreCompleted = false; // ← NOVO: próximo login precisa restaurar de novo
+    bootRestoreCompleted = false; // próximo login precisa restaurar de novo
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = null;
     lastConflictToast = false;
