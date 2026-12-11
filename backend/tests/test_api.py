@@ -140,14 +140,15 @@ class ApiTestCase(unittest.TestCase):
                     headers={"Authorization": f"Bearer {token}"},
                 )
 
-        self.assertEqual(response.status_code, 502)
+        # O endpoint degrada falhas upstream para HTTP 200 + warning acionável.
+        self.assertEqual(response.status_code, 200)
         result = response.get_json()
         self.assertEqual(result["provider_status"], 403)
         self.assertEqual(result["code"], "PA_UNAUTHORIZED_RESULT_FROM_POLICIES")
         self.assertEqual(result["blocked_by"], "PolicyAgent")
         self.assertEqual(result["request_id"], "request-123")
         self.assertNotIn("secret-token", response.get_data(as_text=True))
-        self.assertIn("política de autorização", result["error"])
+        self.assertIn("política de autorização", result["warning"])
 
     def test_mercadolivre_diagnostics_are_admin_only_and_sanitize_user_profile(self):
         from io import BytesIO
