@@ -118,6 +118,84 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(result["results"][0]["seller"]["nickname"], "Vendedor 42")
         self.assertIn("sites/MLB/search", mocked.call_args.args[0].full_url)
 
+    def test_price_search_preserves_upstream_403_diagnostics_without_exposing_token(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        token = self._token()
+        upstream_body = json.dumps({
+            "message": "At least one policy returned UNAUTHORIZED.",
+            "blocked_by": "PolicyAgent",
+            "status": 403,
+            "code": "PA_UNAUTHORIZED_RESULT_FROM_POLICIES",
+        }).encode("utf-8")
+        upstream_error = HTTPError(
+            "https://api.mercadolibre.com/sites/MLB/search", 403, "Forbidden",
+            {"x-request-id": "request-123"}, BytesIO(upstream_body),
+        )
+        with patch.dict(os.environ, {"MERCADOLIBRE_ACCESS_TOKEN": "secret-token"}):
+            with patch("backend.urlopen", side_effect=upstream_error):
+                response = self.client.get(
+                    "/api/price-search?q=arroz",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+
+        self.assertEqual(response.status_code, 502)
+        result = response.get_json()
+        self.assertEqual(result["provider_status"], 403)
+        self.assertEqual(result["code"], "PA_UNAUTHORIZED_RESULT_FROM_POLICIES")
+        self.assertEqual(result["blocked_by"], "PolicyAgent")
+        self.assertEqual(result["request_id"], "request-123")
+        self.assertNotIn("secret-token", response.get_data(as_text=True))
+        self.assertIn("política de autorização", result["error"])
+
+    def test_mercadolivre_diagnostics_are_admin_only_and_sanitize_user_profile(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        token = self._token()
+        headers = {"Authorization": f"Bearer {token}"}
+        denied = self.client.get(
+            "/api/admin/integrations/mercadolivre/diagnostics"
+        )
+        self.assertEqual(denied.status_code, 401)
+
+        auth_response = MagicMock()
+        auth_response.__enter__.return_value.status = 200
+        auth_response.__enter__.return_value.headers = {"x-request-id": "auth-456"}
+        auth_response.__enter__.return_value.read.return_value = json.dumps({
+            "id": 123, "nickname": "private-user-profile"
+        }).encode("utf-8")
+        search_error = HTTPError(
+            "https://api.mercadolibre.com/sites/MLB/search", 403, "Forbidden",
+            {"x-request-id": "search-789"},
+            BytesIO(json.dumps({
+                "message": "At least one policy returned UNAUTHORIZED.",
+                "blocked_by": "PolicyAgent",
+                "status": 403,
+                "code": "PA_UNAUTHORIZED_RESULT_FROM_POLICIES",
+            }).encode("utf-8")),
+        )
+        with patch.dict(os.environ, {"MERCADOLIBRE_ACCESS_TOKEN": "secret-token"}):
+            with patch("backend.urlopen", side_effect=[auth_response, search_error]):
+                response = self.client.get(
+                    "/api/admin/integrations/mercadolivre/diagnostics",
+                    headers=headers,
+                )
+
+        self.assertEqual(response.status_code, 200)
+        result = response.get_json()
+        self.assertTrue(result["token_configured"])
+        self.assertTrue(result["checks"]["authentication"]["ok"])
+        self.assertEqual(result["checks"]["authentication"]["status"], 200)
+        self.assertEqual(result["checks"]["search"]["status"], 403)
+        self.assertEqual(
+            result["checks"]["search"]["code"],
+            "PA_UNAUTHORIZED_RESULT_FROM_POLICIES",
+        )
+        self.assertNotIn("private-user-profile", response.get_data(as_text=True))
+        self.assertNotIn("secret-token", response.get_data(as_text=True))
+
     def test_price_history_is_persisted_and_idempotent(self):
         self.assertEqual(self.client.get("/api/prices/history").status_code, 401)
         token = self._token()
