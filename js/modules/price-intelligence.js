@@ -140,8 +140,13 @@ window.priceIntelligence = (function () {
         // Evita memory leak e o erro "Canvas is already in use" do Chart.js.
         destroyCharts();
 
+        const container = document.getElementById('view-price-monitor');
+        if (!container) {
+            console.error('[priceIntelligence] Container #view-price-monitor não encontrado.');
+            return;
+        }
         if (!checkDependencies()) {
-            document.getElementById('mainContent').innerHTML = `
+            container.innerHTML = `
                 <div class="alert alert-danger">
                     <i class="bi bi-exclamation-triangle"></i>
                     Erro ao carregar módulo de Inteligência de Preços. Dependências não encontradas.
@@ -150,7 +155,6 @@ window.priceIntelligence = (function () {
             return;
         }
 
-        const container = document.getElementById('mainContent');
         container.innerHTML = `
             <div class="fade-in">
                 <!-- Header -->
@@ -452,6 +456,7 @@ window.priceIntelligence = (function () {
 
             currentResults = results;
             renderResults(results, query);
+            if (data.warning) renderProviderWarning(data);
 
         } catch (error) {
             clearTimeout(timeoutId);
@@ -472,6 +477,36 @@ window.priceIntelligence = (function () {
                 `;
             }
         }
+    }
+
+    // Exibe bloqueios/indisponibilidade do provedor sem tratar HTTP 200 como sucesso.
+    function renderProviderWarning(data) {
+        const resultsBody = document.getElementById('results-body');
+        if (!resultsBody) return;
+        const links = data.manual_links && typeof data.manual_links === 'object'
+            ? Object.entries(data.manual_links)
+            : [];
+        const safeLinks = links.map(([key, value]) => {
+            const url = String(value || '');
+            if (!/^https:\/\//i.test(url)) return '';
+            const label = key === 'google_shopping' ? 'Google Shopping' : 'Mercado Livre';
+            return `<a class="btn btn-sm btn-outline-primary me-2 mt-2" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+        }).filter(Boolean).join('');
+        const details = [
+            data.code ? `Código: ${escapeHtml(data.code)}` : '',
+            data.provider_status ? `HTTP do provedor: ${Number(data.provider_status)}` : '',
+            data.blocked_by ? `Bloqueio: ${escapeHtml(data.blocked_by)}` : ''
+        ].filter(Boolean).join(' · ');
+        resultsBody.insertAdjacentHTML('afterbegin', `
+            <tr class="table-warning">
+                <td colspan="4">
+                    <div class="fw-semibold"><i class="bi bi-exclamation-triangle me-1"></i>${escapeHtml(data.warning)}</div>
+                    ${details ? `<small class="text-muted">${details}</small>` : ''}
+                    <div>${safeLinks}</div>
+                </td>
+            </tr>
+        `);
+        window.utils?.showToast?.(data.warning, 'warning');
     }
 
     // ========================================
