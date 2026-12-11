@@ -214,7 +214,9 @@ def create_app(test_config=None):
             except (TypeError, ValueError):
                 raise SyncError(f"Data inválida no campo {field}.")
 
-        body = request.get_json(silent=True) or {}
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify(error="O corpo da requisição precisa ser um objeto JSON."), 400
         payload = body.get("state")
         expected = body.get("version")
         if not isinstance(payload, dict):
@@ -262,6 +264,20 @@ def create_app(test_config=None):
                 if not record_id or not nome:
                     raise SyncError("Fornecedor precisa de id e nome.")
                 row = Supplier.query.filter_by(id=record_id, store_id=store_id).first()
+                supplier_values = {
+                    "nome": nome[:160],
+                    "cnpj": str(item.get("cnpj") or "").strip() or None,
+                    "phone": str(item.get("phone") or item.get("fone") or "").strip() or None,
+                    "email": str(item.get("email") or "").strip() or None,
+                    "address": str(item.get("address") or item.get("endereco") or "").strip() or None,
+                    "active": bool(item.get("active", True)),
+                }
+                if user.role != "admin":
+                    if not row or any(getattr(row, field) != value for field, value in supplier_values.items()):
+                        raise SyncError(
+                            "Operadores não podem cadastrar ou alterar fornecedores pelo snapshot.",
+                            403, "SUPPLIER_WRITE_FORBIDDEN"
+                        )
                 if not row:
                     row = Supplier(id=record_id, store_id=store_id, nome=nome)
                     db.session.add(row)
@@ -356,6 +372,31 @@ def create_app(test_config=None):
                         category_id = None
                 quantity = as_decimal(item.get("qtd", item.get("quantity", 0)), "products.qtd", "0.001", Decimal("0.000"))
                 row = Product.query.filter_by(id=record_id, store_id=store_id).first()
+                if user.role != "admin":
+                    if not row:
+                        raise SyncError(
+                            "Operadores não podem cadastrar produtos pelo snapshot.",
+                            403, "PRODUCT_WRITE_FORBIDDEN"
+                        )
+                    protected_changes = {
+                        "code": code,
+                        "nome": nome[:200],
+                        "preco": as_decimal(item.get("preco", item.get("price", 0)), "products.preco", default=Decimal("0.00")),
+                        "cost": as_decimal(item.get("cost"), "products.cost"),
+                        "categoria": str(item.get("categoria") or item.get("category") or "").strip() or None,
+                        "category_id": category_id,
+                        "unit": str(item.get("unit") or "UN").strip()[:20],
+                        "supplier_id": supplier_id,
+                        "active": bool(item.get("active", True)),
+                        "min_stock": as_decimal(item.get("min_stock", item.get("minStock", 0)), "products.min_stock", "0.001", Decimal("0.000")),
+                        "max_stock": as_decimal(item.get("max_stock", item.get("maxStock")), "products.max_stock", "0.001"),
+                        "expires_on": as_date(item.get("expires_on") or item.get("expiryDate"), "products.expires_on"),
+                    }
+                    if any(getattr(row, field) != value for field, value in protected_changes.items()):
+                        raise SyncError(
+                            "Operadores não podem alterar dados cadastrais, preços ou ativação de produtos.",
+                            403, "PRODUCT_WRITE_FORBIDDEN"
+                        )
                 if not row:
                     row = Product(id=record_id, store_id=store_id, nome=nome)
                     db.session.add(row)
@@ -400,6 +441,14 @@ def create_app(test_config=None):
                     cashier.sales_count = int(cashier_data.get("salesCount") or 0)
                     cashier.status = str(cashier_data.get("status") or "aberto")[:20]
                     cashier.opened_at = as_datetime(cashier_data.get("openedAt"), "pdvSession.openedAt")
+                    cashier.closing_balance = as_decimal(
+                        cashier_data.get("closingBalance", cashier_data.get("closing_balance")),
+                        "pdvSession.closingBalance"
+                    )
+                    cashier.closed_at = as_datetime(
+                        cashier_data.get("closedAt") or cashier_data.get("closed_at"),
+                        "pdvSession.closedAt"
+                    ) if cashier_data.get("closedAt") or cashier_data.get("closed_at") else None
                     cashier.raw_data = cashier_data
 
             db.session.flush()
@@ -420,7 +469,9 @@ def create_app(test_config=None):
                     client_id = None
                 requested_cashier = str(item.get("cashierSession") or item.get("cashier_session_id") or "").strip() or None
                 if requested_cashier and not CashierSession.query.filter_by(id=requested_cashier, store_id=store_id).first():
-                    requested_cashier = cashier_id if cashier_id and CashierSession.query.filter_by(id=cashier_id, store_id=store_id).first() else None
+                    # Não reatribui uma venda histórica à sessão atualmente aberta.
+                    # Mantém a referência original em raw_data para reconciliação posterior.
+                    requested_cashier = None
                 sale = Sale.query.filter_by(id=sale_id, store_id=store_id).first()
                 if not sale:
                     sale = Sale(id=sale_id, store_id=store_id)
@@ -440,26 +491,37 @@ def create_app(test_config=None):
                 sale.raw_data = item
                 db.session.flush()
 
+                if "items" not in item or not isinstance(item.get("items"), list):
+                    raise SyncError(f"Itens da venda {sale_id} precisam ser uma lista explícita.")
+                sale_items = item["items"]
+                # Só substitui os itens depois de validar o formato da seção.
                 SaleItem.query.filter_by(store_id=store_id, sale_id=sale_id).delete(synchronize_session=False)
-                sale_items = item.get("items") or []
-                if not isinstance(sale_items, list):
-                    raise SyncError(f"Itens da venda {sale_id} precisam ser uma lista.")
                 for line in sale_items:
                     if not isinstance(line, dict):
                         raise SyncError(f"Item inválido na venda {sale_id}.")
                     product_id = str(line.get("productId") or line.get("product_id") or line.get("id") or "").strip() or None
                     if product_id and not Product.query.filter_by(id=product_id, store_id=store_id).first():
                         product_id = None
-                    qty = as_decimal(line.get("qty", line.get("quantity", 0)), "sale_items.quantity", "0.001")
-                    unit_price = as_decimal(line.get("preco", line.get("unit_price", line.get("price", 0))), "sale_items.unit_price")
-                    line_total = as_decimal(line.get("subtotal", line.get("line_total", qty * unit_price)), "sale_items.line_total")
+                    qty = as_decimal(line.get("qty", line.get("quantity")), "sale_items.quantity", "0.001")
+                    unit_price = as_decimal(line.get("preco", line.get("unit_price", line.get("price"))), "sale_items.unit_price")
+                    if qty is None:
+                        raise SyncError(f"Campo obrigatório ausente: sale_items.quantity na venda {sale_id}.")
+                    if unit_price is None:
+                        raise SyncError(f"Campo obrigatório ausente: sale_items.unit_price na venda {sale_id}.")
+                    discount_percent = as_decimal(line.get("discount", 0), "sale_items.discount", "0.01", Decimal("0.00"))
+                    if discount_percent < 0 or discount_percent > 100:
+                        raise SyncError(f"Desconto percentual inválido no item da venda {sale_id}.")
+                    gross_total = (qty * unit_price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    discount_amount = (gross_total * discount_percent / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    fallback_total = gross_total - discount_amount
+                    line_total = as_decimal(line.get("subtotal", line.get("line_total", fallback_total)), "sale_items.line_total")
                     product = Product.query.filter_by(id=product_id, store_id=store_id).first() if product_id else None
                     sale_item = SaleItem(
                         store_id=store_id, sale_id=sale_id, product_id=product_id,
                         product_name=str(line.get("nome") or line.get("name") or (product.nome if product else "Produto não identificado"))[:200],
                         product_code=str(line.get("code") or line.get("codigo") or (product.code if product else ""))[:80] or None,
                         quantity=qty, unit_price=unit_price,
-                        discount=as_decimal(line.get("discount", 0), "sale_items.discount", default=Decimal("0.00")),
+                        discount=discount_amount,
                         line_total=line_total, raw_data=line,
                     )
                     if db.engine.dialect.name == "sqlite":
