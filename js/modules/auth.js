@@ -40,6 +40,9 @@ window.auth = (function() {
         const user = result.user;
         const authData = { user, timestamp: Date.now(), token: result.access_token };
         const storage = rememberMe ? localStorage : sessionStorage;
+        // Uma única identidade por origem: evita que uma sessão antiga em
+        // localStorage prevaleça sobre o novo login em sessionStorage.
+        (rememberMe ? sessionStorage : localStorage).removeItem(AUTH_KEY);
         storage.setItem(AUTH_KEY, JSON.stringify(authData));
         try {
             await window.gstApi.restoreState();
