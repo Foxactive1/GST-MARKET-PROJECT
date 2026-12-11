@@ -103,32 +103,30 @@ BOOT DO SISTEMA
 
 async function bootApplication(){
 
-if (window.auth?.isAuthenticated() && window.auth.restoreSession) {
-  const restored = await window.auth.restoreSession();
-  if (!restored) {
+  if (window.auth?.isAuthenticated() && window.auth.restoreSession) {
+    const restored = await window.auth.restoreSession();
+    if (!restored) { switchView('login'); return; }
+  }
+
+  if(!window.auth || !window.auth.isAuthenticated()){
     switchView('login');
     return;
   }
+
+  // ===== NOVO =====
+  if (window.gstApi?.isConfigured?.()) {
+    try {
+      await window.gstApi.restoreState();
+    } catch (err) {
+      console.warn('[boot] restoreState falhou:', err.message);
+    }
+  }
+  // ================
+
+  const user = window.auth.getUser();
+  const defaultView = user.role === 'admin' ? 'dashboard' : 'pdv';
+  switchView(defaultView);
 }
-
-if(!window.auth || !window.auth.isAuthenticated()){
-
-switchView('login');
-
-return;
-
-}
-
-const user = window.auth.getUser();
-
-const defaultView = user.role === 'admin'
-? 'dashboard'
-: 'pdv';
-
-switchView(defaultView);
-
-}
-
 
 
 /*
