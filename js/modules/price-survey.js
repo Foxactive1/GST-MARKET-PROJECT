@@ -7,7 +7,7 @@
  *   - Médias:    consulta /api/prices/average-by-region
  *
  * Depende de:
- *   - window.api (js/api-client.js) — fallback para fetch puro
+ *   - window.gstApi (js/api-client.js) — cliente centralizado com JWT
  *   - window.app.switchView('price-survey')
  *   - Bootstrap (form-control, btn, alert, spinner-border, datalist)
  */
@@ -17,11 +17,6 @@
   // -------------------------------------------------------------------------
   // Configuração
   // -------------------------------------------------------------------------
-  const API_URL =
-    (window.API_CONFIG && window.API_CONFIG.baseUrl) ||
-    'https://gst-market-api.onrender.com';
-  const TOKEN_KEY =
-    (window.API_CONFIG && window.API_CONFIG.tokenKey) || 'gst_token';
   const REGIONS = ['Franca', 'Ribeirão Preto'];
 
   const state = {
@@ -32,29 +27,16 @@
   };
 
   // -------------------------------------------------------------------------
-  // HTTP — usa window.api se existir; senão fetch direto
+  // HTTP — cliente centralizado (JWT, URL, cabeçalhos e erros).
+  // Aceita rotas legadas com /api; gstApi já inclui esse prefixo na base.
   // -------------------------------------------------------------------------
   async function apiFetch(path, options = {}) {
-    if (window.api && typeof window.api.request === 'function') {
-      return window.api.request(path, options);
+    if (!window.gstApi?.isConfigured?.()) {
+      throw new Error('API GST não configurada. Verifique js/api-config.js.');
     }
-    const token = localStorage.getItem(TOKEN_KEY);
-    const res = await fetch(API_URL + path, {
-      ...options,
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(options.headers || {}),
-      },
-    });
-    let data = {};
-    try { data = await res.json(); } catch {}
-    if (!res.ok) {
-      const err = new Error(data.error || `HTTP ${res.status}`);
-      err.status = res.status;
-      err.data = data;
-      throw err;
-    }
-    return data;
+    const rawPath = String(path || '');
+    const apiPath = rawPath.startsWith('/api/') ? rawPath.slice(4) : rawPath;
+    return window.gstApi.request(apiPath, options);
   }
 
   // -------------------------------------------------------------------------
