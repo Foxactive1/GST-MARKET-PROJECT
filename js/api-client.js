@@ -2,6 +2,7 @@ window.gstApi = (function () {
   'use strict';
 
   const AUTH_KEY = 'supermercado_auth';
+  const DIRTY_KEY = 'gst-market-relational-sync-pending';
   let version = 0;
   let saveTimer = null;
   let lastConflictToast = false;
@@ -67,8 +68,18 @@ window.gstApi = (function () {
   // salvando (offline-first) e sincronizar quando a conexão voltar.
   async function restoreState() {
     try {
+      const localPending = localStorage.getItem(DIRTY_KEY) === '1';
+      const localSnapshot = window.state?.get?.();
       const result = await request('/state');
       version = Number.isInteger(result.version) ? result.version : 0;
+
+      // Se há alterações locais ainda não confirmadas, não descarte o backup
+      // sobrescrevendo-o com um snapshot remoto mais antigo.
+      if (localPending && localSnapshot) {
+        bootRestoreCompleted = true;
+        await saveSnapshot(localSnapshot);
+        return true;
+      }
 
       if (result.state && window.state?.replaceFromServer) {
         window.state.replaceFromServer(result.state);
@@ -103,6 +114,9 @@ window.gstApi = (function () {
       return;
     }
 
+    // O localStorage continua sendo o backup offline. A marca só é removida
+    // após confirmação do endpoint relacional no servidor.
+    localStorage.setItem(DIRTY_KEY, '1');
     const snapshot = JSON.parse(JSON.stringify(state));
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
@@ -113,18 +127,19 @@ window.gstApi = (function () {
 
   async function saveSnapshot(snapshot) {
     try {
-      const result = await request('/state', {
+      const result = await request('/sync/snapshot', {
         method: 'PUT',
         body: JSON.stringify({ state: snapshot, version })
       });
-      version = result.version;
+      version = Number.isInteger(result.version) ? result.version : version;
+      localStorage.removeItem(DIRTY_KEY);
       lastConflictToast = false;
     } catch (error) {
       if (error.status === 409) {
         version = Number.isInteger(error.version) ? error.version : version;
         if (!lastConflictToast) {
           window.utils?.showToast?.(
-            'Os dados foram alterados em outra sessão. Recarregue antes de continuar.',
+            'Há alterações locais pendentes e o servidor foi atualizado em outra sessão. O backup local foi preservado; sincronização requer reconciliação.',
             'warning'
           );
           lastConflictToast = true;
