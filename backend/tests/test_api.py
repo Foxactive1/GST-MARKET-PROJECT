@@ -542,6 +542,35 @@ class ApiTestCase(unittest.TestCase):
             self.assertEqual(product.nome, "Produto original")
             self.assertEqual(float(product.preco), 10.0)
 
+
+    def test_operator_cannot_create_fidelity_config_via_snapshot(self):
+        with self.app.app_context():
+            store = Store.query.first()
+            db.session.add(User(
+                store_id=store.id,
+                username="operador-fidelidade",
+                name="Operador",
+                password_hash=generate_password_hash("senha-de-teste"),
+                role="operador",
+            ))
+            db.session.commit()
+
+        login = self.client.post("/api/auth/login", json={
+            "username": "operador-fidelidade", "password": "senha-de-teste"
+        })
+        token = login.get_json()["access_token"]
+        response = self.client.put(
+            "/api/sync/snapshot",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"state": {"fidelity": {"enabled": False}}, "version": 0},
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.get_json()["code"], "FIDELITY_CONFIG_WRITE_FORBIDDEN")
+
+        from backend.models import FidelityConfig
+        with self.app.app_context():
+            self.assertEqual(FidelityConfig.query.count(), 0)
+
     def test_missing_historical_cashier_session_is_not_reassigned(self):
         token = self._token()
         response = self.client.put(
