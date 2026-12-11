@@ -264,6 +264,20 @@ def create_app(test_config=None):
                 if not record_id or not nome:
                     raise SyncError("Fornecedor precisa de id e nome.")
                 row = Supplier.query.filter_by(id=record_id, store_id=store_id).first()
+                supplier_values = {
+                    "nome": nome[:160],
+                    "cnpj": str(item.get("cnpj") or "").strip() or None,
+                    "phone": str(item.get("phone") or item.get("fone") or "").strip() or None,
+                    "email": str(item.get("email") or "").strip() or None,
+                    "address": str(item.get("address") or item.get("endereco") or "").strip() or None,
+                    "active": bool(item.get("active", True)),
+                }
+                if user.role != "admin":
+                    if not row or any(getattr(row, field) != value for field, value in supplier_values.items()):
+                        raise SyncError(
+                            "Operadores não podem cadastrar ou alterar fornecedores pelo snapshot.",
+                            403, "SUPPLIER_WRITE_FORBIDDEN"
+                        )
                 if not row:
                     row = Supplier(id=record_id, store_id=store_id, nome=nome)
                     db.session.add(row)
@@ -374,6 +388,9 @@ def create_app(test_config=None):
                         "unit": str(item.get("unit") or "UN").strip()[:20],
                         "supplier_id": supplier_id,
                         "active": bool(item.get("active", True)),
+                        "min_stock": as_decimal(item.get("min_stock", item.get("minStock", 0)), "products.min_stock", "0.001", Decimal("0.000")),
+                        "max_stock": as_decimal(item.get("max_stock", item.get("maxStock")), "products.max_stock", "0.001"),
+                        "expires_on": as_date(item.get("expires_on") or item.get("expiryDate"), "products.expires_on"),
                     }
                     if any(getattr(row, field) != value for field, value in protected_changes.items()):
                         raise SyncError(
