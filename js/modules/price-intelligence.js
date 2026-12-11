@@ -889,6 +889,9 @@ window.priceIntelligence = (function () {
                 let remote = Array.isArray(response.items) ? response.items : [];
                 let local = [];
                 try { local = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); } catch (_) {}
+                if (!Array.isArray(local) || !local.length) {
+                    local = window.state?.getPriceHistory?.() || [];
+                }
                 const remoteIds = new Set(remote.map(item => String(item.id)));
                 const pending = local.filter(item => item?.id && !remoteIds.has(String(item.id)));
                 if (pending.length) {
