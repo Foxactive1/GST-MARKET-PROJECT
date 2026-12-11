@@ -132,7 +132,16 @@ window.gstApi = (function () {
         body: JSON.stringify({ state: snapshot, version })
       });
       version = Number.isInteger(result.version) ? result.version : version;
-      localStorage.removeItem(DIRTY_KEY);
+      const pendingSections = Array.isArray(result.pending_sections) ? result.pending_sections : [];
+      if (pendingSections.length === 0) {
+        localStorage.removeItem(DIRTY_KEY);
+      } else {
+        localStorage.setItem(DIRTY_KEY, '1');
+        window.utils?.showToast?.(
+          'Backup sincronizado, mas há módulos aguardando integração relacional: ' + pendingSections.join(', '),
+          'warning'
+        );
+      }
       lastConflictToast = false;
     } catch (error) {
       if (error.status === 409) {
