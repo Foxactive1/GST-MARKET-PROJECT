@@ -147,8 +147,42 @@ def create_app(test_config=None):
             with urlopen(upstream_request, timeout=10) as upstream:
                 payload = json.loads(upstream.read().decode("utf-8"))
         except HTTPError as error:
-            app.logger.warning("Mercado Livre price search returned HTTP %s", error.code)
-            return jsonify(error="O Mercado Livre recusou a pesquisa. Tente novamente mais tarde."), 502
+            try:
+                upstream_error = json.loads(error.read().decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                upstream_error = {}
+            if not isinstance(upstream_error, dict):
+                upstream_error = {}
+            provider_code = str(upstream_error.get("code") or "UPSTREAM_HTTP_ERROR")[:120]
+            blocked_by = str(upstream_error.get("blocked_by") or "")[:80] or None
+            request_id = (
+                error.headers.get("x-request-id")
+                or error.headers.get("x-correlation-id")
+                if error.headers else None
+            )
+            if error.code == 403:
+                message = (
+                    "O Mercado Livre bloqueou a pesquisa por uma política de autorização. "
+                    "Verifique as permissões da aplicação e a conta vinculada."
+                )
+            elif error.code == 401:
+                message = "A credencial do Mercado Livre foi recusada. Verifique o token configurado."
+            elif error.code == 429:
+                message = "O Mercado Livre limitou temporariamente as consultas. Tente novamente mais tarde."
+            else:
+                message = "O Mercado Livre recusou a pesquisa. Tente novamente mais tarde."
+            app.logger.warning(
+                "Mercado Livre price search failed: status=%s code=%s blocked_by=%s request_id=%s",
+                error.code, provider_code, blocked_by, request_id,
+            )
+            return jsonify(
+                error=message,
+                code=provider_code,
+                provider_status=error.code,
+                blocked_by=blocked_by,
+                request_id=request_id,
+                retry_after=error.headers.get("Retry-After") if error.headers else None,
+            ), 502
         except (TimeoutError, URLError):
             return jsonify(error="Não foi possível consultar o Mercado Livre agora."), 504
         except (ValueError, UnicodeDecodeError):
@@ -182,6 +216,80 @@ def create_app(test_config=None):
             })
 
         return jsonify(query=query, provider="Mercado Livre", results=results), 200
+
+    def probe_mercadolivre(path, access_token):
+        """Probe an upstream endpoint and return only non-sensitive diagnostic metadata."""
+        probe_headers = {"Accept": "application/json", "User-Agent": "GST-Market/1.0"}
+        if access_token:
+            probe_headers["Authorization"] = "Bearer " + access_token
+        probe_url = "https://api.mercadolibre.com" + path
+        probe_request = UrlRequest(probe_url, headers=probe_headers, method="GET")
+        try:
+            with urlopen(probe_request, timeout=8) as upstream:
+                status = getattr(upstream, "status", 200)
+                response_headers = upstream.headers
+                raw_body = upstream.read()
+        except HTTPError as error:
+            status = error.code
+            response_headers = error.headers
+            raw_body = error.read()
+        except (TimeoutError, URLError):
+            return {"status": None, "ok": False, "code": "CONNECTION_ERROR",
+                    "message": "Não foi possível conectar ao Mercado Livre."}
+        except Exception:
+            app.logger.exception("Mercado Livre diagnostic probe failed")
+            return {"status": None, "ok": False, "code": "PROBE_ERROR",
+                    "message": "Falha ao executar o diagnóstico."}
+
+        try:
+            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except (ValueError, UnicodeDecodeError):
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        headers = response_headers or {}
+        result = {"status": status, "ok": 200 <= status < 300}
+        code = body.get("code")
+        blocked_by = body.get("blocked_by")
+        if code:
+            result["code"] = str(code)[:120]
+        if blocked_by:
+            result["blocked_by"] = str(blocked_by)[:80]
+        if body.get("message"):
+            result["message"] = str(body["message"])[:300]
+        request_id = headers.get("x-request-id") or headers.get("x-correlation-id")
+        if request_id:
+            result["request_id"] = str(request_id)[:160]
+        return result
+
+    @app.get("/api/admin/integrations/mercadolivre/diagnostics")
+    @jwt_required()
+    def mercadolivre_diagnostics():
+        """Admin-only, read-only diagnostic; never returns credentials or user profile data."""
+        user = authenticated_user()
+        if not user:
+            return jsonify(error="Sessão inválida."), 401
+        if user.role != "admin":
+            return jsonify(error="Acesso restrito a administradores."), 403
+
+        access_token = os.getenv("MERCADOLIBRE_ACCESS_TOKEN", "").strip()
+        checks = {}
+        if access_token:
+            checks["authentication"] = probe_mercadolivre("/users/me", access_token)
+        else:
+            checks["authentication"] = {
+                "status": "skipped", "ok": False, "code": "TOKEN_NOT_CONFIGURED",
+                "message": "MERCADOLIBRE_ACCESS_TOKEN não está configurado.",
+            }
+        checks["search"] = probe_mercadolivre(
+            "/sites/MLB/search?" + urlencode({"q": "arroz", "limit": 1}),
+            access_token,
+        )
+        return jsonify(
+            provider="Mercado Livre",
+            token_configured=bool(access_token),
+            checks=checks,
+        ), 200
 
 
     def serialize_price_history(item):
