@@ -192,13 +192,28 @@ class ApiTestCase(unittest.TestCase):
         response = self.client.post(
             "/api/prices/suggestion",
             headers={"Authorization": f"Bearer {token}"},
-            json={"cost": 100, "target_margin": 0.20, "competitor_prices": [130, 132]},
+            json={"cost": 100, "target_margin": 0.20, "competitor_prices": []},
         )
         self.assertEqual(response.status_code, 200)
         result = response.get_json()
         self.assertEqual(result["minimum_price"], 125.0)
         self.assertEqual(result["suggested_price"], 125.0)
         self.assertEqual(result["effective_margin"], 0.2)
+
+    def test_price_suggestion_undercuts_market_without_breaching_margin_floor(self):
+        token = self._token()
+        response = self.client.post(
+            "/api/prices/suggestion",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"cost": 100, "target_margin": 0.20, "competitor_prices": [130, 132]},
+        )
+        self.assertEqual(response.status_code, 200)
+        result = response.get_json()
+        self.assertEqual(result["minimum_price"], 125.0)
+        self.assertEqual(result["market_lowest"], 130.0)
+        self.assertEqual(result["suggested_price"], 129.95)
+        self.assertEqual(result["effective_margin"], 0.23)
+        self.assertEqual(result["comparable_count"], 2)
 
     def test_price_suggestion_rejects_invalid_margin(self):
         token = self._token()
