@@ -99,7 +99,7 @@ window.estoque = (function() {
     
     function render() {
         if (!checkDependencies()) {
-            document.getElementById('mainContent').innerHTML = `
+            document.getElementById('view-estoque').innerHTML = `
                 <div class="alert alert-danger">
                     <i class="bi bi-exclamation-triangle"></i>
                     Erro ao carregar módulo Estoque. Dependências não encontradas.
@@ -108,7 +108,7 @@ window.estoque = (function() {
             return;
         }
         
-        const container = document.getElementById('mainContent');
+        const container = document.getElementById('view-estoque');
         const state = window.state.get();
         
         // Verifica alertas antes de renderizar
