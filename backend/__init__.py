@@ -406,6 +406,9 @@ def create_app(test_config=None):
 
             # 5. Vendas e itens. Reenvios atualizam a venda e substituem seus
             # itens na mesma transação, evitando duplicação após retry offline.
+            # SQLite não aplica autoincremento a BIGINT PRIMARY KEY; IDs
+            # explícitos neste dialeto mantêm a suíte de testes equivalente.
+            next_sqlite_item_id = (db.session.query(func.max(SaleItem.id)).scalar() or 0) + 1
             for item in sales:
                 if not isinstance(item, dict):
                     raise SyncError("Venda inválida no snapshot.")
@@ -451,14 +454,18 @@ def create_app(test_config=None):
                     unit_price = as_decimal(line.get("preco", line.get("unit_price", line.get("price", 0))), "sale_items.unit_price")
                     line_total = as_decimal(line.get("subtotal", line.get("line_total", qty * unit_price)), "sale_items.line_total")
                     product = Product.query.filter_by(id=product_id, store_id=store_id).first() if product_id else None
-                    db.session.add(SaleItem(
+                    sale_item = SaleItem(
                         store_id=store_id, sale_id=sale_id, product_id=product_id,
                         product_name=str(line.get("nome") or line.get("name") or (product.nome if product else "Produto não identificado"))[:200],
                         product_code=str(line.get("code") or line.get("codigo") or (product.code if product else ""))[:80] or None,
                         quantity=qty, unit_price=unit_price,
                         discount=as_decimal(line.get("discount", 0), "sale_items.discount", default=Decimal("0.00")),
                         line_total=line_total, raw_data=line,
-                    ))
+                    )
+                    if db.engine.dialect.name == "sqlite":
+                        sale_item.id = next_sqlite_item_id
+                        next_sqlite_item_id += 1
+                    db.session.add(sale_item)
 
             # O JSON é mantido como backup remoto na mesma transação das tabelas.
             if state_row:
