@@ -173,8 +173,8 @@ def create_app(test_config=None):
         """
         from datetime import date
         from .models import (
-            CashierSession, Client, Inventory, Product, Sale, SaleItem,
-            Supplier,
+            CashierSession, Client, FidelityConfig, Inventory, Product,
+            Sale, SaleItem, Supplier,
         )
 
         class SyncError(Exception):
@@ -231,11 +231,12 @@ def create_app(test_config=None):
             state_row = StoreState.query.filter_by(store_id=store_id).with_for_update().first()
             current_version = state_row.version if state_row else 0
             if expected != current_version:
+                remote_state = state_row.payload if state_row else None
                 db.session.rollback()
                 return jsonify(
                     error="O estado remoto foi alterado em outra sessão.",
                     code="VERSION_CONFLICT", version=current_version,
-                    state=state_row.payload if state_row else None,
+                    state=remote_state,
                 ), 409
 
             suppliers = payload.get("suppliers") or []
@@ -296,6 +297,27 @@ def create_app(test_config=None):
                 )
                 row.active = bool(item.get("active", True))
                 row.raw_data = item
+
+            # Configuração de fidelidade (os lançamentos individuais serão
+            # reconciliados por eventos de venda em uma etapa complementar).
+            fidelity = payload.get("fidelity")
+            if isinstance(fidelity, dict):
+                config = FidelityConfig.query.filter_by(store_id=store_id).first()
+                if not config:
+                    config = FidelityConfig(store_id=store_id)
+                    db.session.add(config)
+                config.enabled = bool(fidelity.get("enabled", True))
+                config.points_rate = as_decimal(fidelity.get("rate", fidelity.get("points_rate", 1)),
+                                                "fidelity.rate", "0.0001", Decimal("1.0000"))
+                config.signup_bonus = int(fidelity.get("bonus", fidelity.get("signup_bonus", 0)) or 0)
+                config.discount_points = int(fidelity.get("discountPoints", fidelity.get("discount_points", 100)) or 100)
+                config.discount_value = as_decimal(
+                    fidelity.get("discountValue", fidelity.get("discount_value", 5)),
+                    "fidelity.discountValue", default=Decimal("5.00")
+                )
+                config.expiry_days = int(fidelity.get("expiryDays", fidelity.get("expiry_days", 365)) or 365)
+                config.birthday_bonus = bool(fidelity.get("birthdayBonus", fidelity.get("birthday_bonus", False)))
+                config.first_purchase_bonus = bool(fidelity.get("firstPurchaseBonus", fidelity.get("first_purchase_bonus", False)))
 
             db.session.flush()
 
