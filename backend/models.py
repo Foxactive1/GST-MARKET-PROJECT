@@ -2,7 +2,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import UniqueConstraint
+from sqlalchemy import Index, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 
 from . import db
@@ -14,11 +14,18 @@ def new_id():
 
 _json_type = db.JSON().with_variant(JSONB, "postgresql")
 
+# Tipos de observação de preço. Mantido como constante para validar no endpoint
+# e como referência para quem for ler o schema.
+PRICE_SOURCE_TYPES = ("own_store", "competitor", "supplier", "market_survey")
+
 
 class Store(db.Model):
     __tablename__ = "stores"
     id = db.Column(db.String(36), primary_key=True, default=new_id)
     name = db.Column(db.String(160), nullable=False)
+    # Cidade onde a loja está instalada. Usada como fallback quando o preço
+    # registrado em PriceHistory não tem observed_city preenchido.
+    city = db.Column(db.String(80), nullable=True, index=True)
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
@@ -255,7 +262,25 @@ class PriceHistory(db.Model):
     price = db.Column(db.Numeric(14, 2), nullable=False)
     source = db.Column(db.String(160))
     observed_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    # Cidade onde o preço foi observado. Se NULL, herda Store.city via COALESCE
+    # nas queries de agregação (ver /api/prices/average-by-region).
+    observed_city = db.Column(db.String(80), nullable=True)
+    # Distingue preço próprio (own_store) de preço de concorrente (competitor),
+    # de custo de fornecedor (supplier) e de pesquisa de mercado (market_survey).
+    source_type = db.Column(db.String(20), nullable=True)
     raw_data = db.Column(_json_type, nullable=False, default=dict)
+    __table_args__ = (
+        # Otimiza as consultas de média por região (store + cidade + produto + tempo).
+        Index(
+            "ix_price_history_region_lookup",
+            "store_id", "observed_city", "product_name", "observed_at",
+        ),
+        # Otimiza as consultas de média simples por produto em uma loja.
+        Index(
+            "ix_price_history_product_time",
+            "store_id", "product_name", "observed_at",
+        ),
+    )
 
 
 class StoreState(db.Model):
