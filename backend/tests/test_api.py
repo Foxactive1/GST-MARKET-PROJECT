@@ -155,12 +155,37 @@ class ApiTestCase(unittest.TestCase):
             "id": "store-quote-1", "productName": "Leite", "price": 5.99
         })
         self.assertEqual(saved.status_code, 201)
+
+        with self.app.app_context():
+            other_store = Store(name="Outro Mercado")
+            db.session.add(other_store)
+            db.session.flush()
+            db.session.add(User(
+                store_id=other_store.id,
+                username="admin-outro",
+                name="Outro Admin",
+                password_hash=generate_password_hash("senha-de-teste"),
+                role="admin",
+            ))
+            db.session.commit()
+
+        other_login = self.client.post("/api/auth/login", json={
+            "username": "admin-outro", "password": "senha-de-teste"
+        })
+        other_headers = {"Authorization": f"Bearer {other_login.get_json()['access_token']}"}
+        self.assertEqual(
+            self.client.get("/api/prices/history/store-quote-1", headers=other_headers).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.delete("/api/prices/history/store-quote-1", headers=other_headers).status_code,
+            404,
+        )
+
         detail = self.client.get("/api/prices/history/store-quote-1", headers=headers)
         self.assertEqual(detail.status_code, 200)
         deleted = self.client.delete("/api/prices/history/store-quote-1", headers=headers)
         self.assertEqual(deleted.status_code, 200)
-        missing = self.client.get("/api/prices/history/store-quote-1", headers=headers)
-        self.assertEqual(missing.status_code, 404)
 
     def test_price_suggestion_uses_gross_margin_formula(self):
         token = self._token()
