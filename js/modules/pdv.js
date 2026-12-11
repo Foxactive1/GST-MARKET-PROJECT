@@ -156,7 +156,7 @@ window.pdv = (function() {
     
     function render() {
         if (!checkDependencies()) {
-            document.getElementById('mainContent').innerHTML = `
+            document.getElementById('view-pdv').innerHTML = `
                 <div class="alert alert-danger">
                     <i class="bi bi-exclamation-triangle"></i>
                     Erro ao carregar módulo PDV. Dependências não encontradas.
@@ -165,7 +165,7 @@ window.pdv = (function() {
             return;
         }
         
-        const container = document.getElementById('mainContent');
+        const container = document.getElementById('view-pdv');
         const state = window.state.get();
         
         // Atualiza cache de produtos
