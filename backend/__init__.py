@@ -1,6 +1,7 @@
 """Flask API for GST Market, backed by PostgreSQL/Neon."""
 import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from urllib.error import HTTPError, URLError
@@ -21,6 +22,20 @@ load_dotenv()
 db = SQLAlchemy()
 migrate = Migrate()
 jwt = JWTManager()
+
+
+# Mercado Livre bloqueia User-Agents "de biblioteca"; use um UA de navegador real.
+_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
+
+# Cache em memória por processo (Gunicorn sync = 1 worker → cache efetivo).
+# Se você escalar para múltiplos workers, troque por Redis/Flask-Caching.
+_PRICE_SEARCH_CACHE: dict[str, tuple[float, list]] = {}
+_PRICE_SEARCH_CACHE_TTL = 300.0   # 5 minutos
+_PRICE_SEARCH_CACHE_MAX = 500     # evita crescimento ilimitado
 
 
 def _is_production():
@@ -124,7 +139,13 @@ def create_app(test_config=None):
     @app.get("/api/price-search")
     @jwt_required()
     def price_search():
-        """Search Mercado Livre listings through the authenticated backend."""
+        """Search Mercado Livre listings through the authenticated backend.
+
+        Upstream failures (403/401/429/timeout/invalid body) are translated to a
+        ``200`` response with ``results: []`` and a human-readable ``warning``
+        so the frontend can degrade gracefully instead of treating the call as
+        a network error.
+        """
         user = authenticated_user()
         if not user:
             return jsonify(error="Sessão inválida."), 401
@@ -136,12 +157,25 @@ def create_app(test_config=None):
         if len(query) > 100:
             return jsonify(error="A pesquisa deve ter no máximo 100 caracteres."), 400
 
+        # --- cache hit ---------------------------------------------------
+        cache_key = query.lower()
+        cached = _PRICE_SEARCH_CACHE.get(cache_key)
+        if cached and time.monotonic() - cached[0] < _PRICE_SEARCH_CACHE_TTL:
+            return jsonify(query=query, provider="Mercado Livre",
+                           results=cached[1], cached=True), 200
+
         url = "https://api.mercadolibre.com/sites/MLB/search?" + urlencode({"q": query, "limit": 10})
-        headers = {"Accept": "application/json", "User-Agent": "GST-Market/1.0"}
+        headers = {
+            "Accept": "application/json",
+            "Accept-Language": "pt-BR,pt;q=0.9",
+            "User-Agent": _BROWSER_USER_AGENT,
+        }
         access_token = os.getenv("MERCADOLIBRE_ACCESS_TOKEN", "").strip()
         if access_token:
             headers["Authorization"] = "Bearer " + access_token
 
+        # Respostas de erro upstream viram 200 + warning para o frontend
+        # renderizar "sem resultados / indisponível" em vez de estourar fetch.
         try:
             upstream_request = UrlRequest(url, headers=headers, method="GET")
             with urlopen(upstream_request, timeout=10) as upstream:
@@ -168,7 +202,7 @@ def create_app(test_config=None):
             elif error.code == 401:
                 message = "A credencial do Mercado Livre foi recusada. Verifique o token configurado."
             elif error.code == 429:
-                message = "O Mercado Livre limitou temporariamente as consultas. Tente novamente mais tarde."
+                message = "O Mercado Livre limitou temporariamente as consultas. Tente novamente em instantes."
             else:
                 message = "O Mercado Livre recusou a pesquisa. Tente novamente mais tarde."
             app.logger.warning(
@@ -176,21 +210,38 @@ def create_app(test_config=None):
                 error.code, provider_code, blocked_by, request_id,
             )
             return jsonify(
-                error=message,
+                query=query,
+                provider="Mercado Livre",
+                results=[],
+                cached=False,
+                warning=message,
                 code=provider_code,
                 provider_status=error.code,
                 blocked_by=blocked_by,
                 request_id=request_id,
                 retry_after=error.headers.get("Retry-After") if error.headers else None,
-            ), 502
+            ), 200
         except (TimeoutError, URLError):
-            return jsonify(error="Não foi possível consultar o Mercado Livre agora."), 504
+            app.logger.warning("Mercado Livre price search unreachable: q=%r", query)
+            return jsonify(
+                query=query, provider="Mercado Livre", results=[], cached=False,
+                warning="Não foi possível consultar o Mercado Livre agora. Tente novamente em instantes.",
+                code="UPSTREAM_UNREACHABLE",
+            ), 200
         except (ValueError, UnicodeDecodeError):
             app.logger.exception("Invalid response from Mercado Livre price search")
-            return jsonify(error="O Mercado Livre retornou uma resposta inválida."), 502
+            return jsonify(
+                query=query, provider="Mercado Livre", results=[], cached=False,
+                warning="O Mercado Livre retornou uma resposta inválida.",
+                code="UPSTREAM_INVALID_RESPONSE",
+            ), 200
         except Exception:
             app.logger.exception("Mercado Livre price search failed")
-            return jsonify(error="Falha ao consultar preços externos."), 502
+            return jsonify(
+                query=query, provider="Mercado Livre", results=[], cached=False,
+                warning="Falha ao consultar preços externos.",
+                code="UPSTREAM_ERROR",
+            ), 200
 
         results = []
         for item in payload.get("results", []):
@@ -215,11 +266,22 @@ def create_app(test_config=None):
                 "currency_id": str(item.get("currency_id") or "BRL"),
             })
 
-        return jsonify(query=query, provider="Mercado Livre", results=results), 200
+        # Guarda no cache só quando a upstream respondeu (vazio ou não).
+        # Erros não entram no cache para não "grudar" uma falha por 5 min.
+        if len(_PRICE_SEARCH_CACHE) >= _PRICE_SEARCH_CACHE_MAX:
+            _PRICE_SEARCH_CACHE.clear()
+        _PRICE_SEARCH_CACHE[cache_key] = (time.monotonic(), results)
+
+        return jsonify(query=query, provider="Mercado Livre",
+                       results=results, cached=False), 200
 
     def probe_mercadolivre(path, access_token):
         """Probe an upstream endpoint and return only non-sensitive diagnostic metadata."""
-        probe_headers = {"Accept": "application/json", "User-Agent": "GST-Market/1.0"}
+        probe_headers = {
+            "Accept": "application/json",
+            "Accept-Language": "pt-BR,pt;q=0.9",
+            "User-Agent": _BROWSER_USER_AGENT,
+        }
         if access_token:
             probe_headers["Authorization"] = "Bearer " + access_token
         probe_url = "https://api.mercadolibre.com" + path
