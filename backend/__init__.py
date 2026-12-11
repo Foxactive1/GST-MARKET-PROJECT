@@ -16,6 +16,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote_plus, urlencode
 from urllib.request import Request as UrlRequest, urlopen
 
+from .resources import resources as resources_bp
+app.register_blueprint(resources_bp)
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 from flask_cors import CORS
