@@ -118,6 +118,97 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(result["results"][0]["seller"]["nickname"], "Vendedor 42")
         self.assertIn("sites/MLB/search", mocked.call_args.args[0].full_url)
 
+    def test_price_history_is_persisted_and_idempotent(self):
+        self.assertEqual(self.client.get("/api/prices/history").status_code, 401)
+        token = self._token()
+        headers = {"Authorization": f"Bearer {token}"}
+        payload = {
+            "items": [{
+                "id": "quote-001",
+                "productName": "Arroz 5kg",
+                "price": 24.90,
+                "store": "Mercado Livre",
+                "date": "2026-12-10T10:00:00Z",
+                "productId": "legacy-product-id",
+            }]
+        }
+        saved = self.client.post("/api/prices/history", headers=headers, json=payload)
+        self.assertEqual(saved.status_code, 201)
+        self.assertEqual(saved.get_json()["created"], 1)
+
+        duplicate = self.client.post("/api/prices/history", headers=headers, json=payload)
+        self.assertEqual(duplicate.status_code, 201)
+        self.assertEqual(duplicate.get_json()["created"], 0)
+
+        history = self.client.get("/api/prices/history", headers=headers)
+        self.assertEqual(history.status_code, 200)
+        items = history.get_json()["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], "quote-001")
+        self.assertEqual(items[0]["productId"], "legacy-product-id")
+        self.assertEqual(items[0]["price"], 24.9)
+
+    def test_price_history_is_store_scoped(self):
+        token = self._token()
+        headers = {"Authorization": f"Bearer {token}"}
+        saved = self.client.post("/api/prices/history", headers=headers, json={
+            "id": "store-quote-1", "productName": "Leite", "price": 5.99
+        })
+        self.assertEqual(saved.status_code, 201)
+
+        with self.app.app_context():
+            other_store = Store(name="Outro Mercado")
+            db.session.add(other_store)
+            db.session.flush()
+            db.session.add(User(
+                store_id=other_store.id,
+                username="admin-outro",
+                name="Outro Admin",
+                password_hash=generate_password_hash("senha-de-teste"),
+                role="admin",
+            ))
+            db.session.commit()
+
+        other_login = self.client.post("/api/auth/login", json={
+            "username": "admin-outro", "password": "senha-de-teste"
+        })
+        other_headers = {"Authorization": f"Bearer {other_login.get_json()['access_token']}"}
+        self.assertEqual(
+            self.client.get("/api/prices/history/store-quote-1", headers=other_headers).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.delete("/api/prices/history/store-quote-1", headers=other_headers).status_code,
+            404,
+        )
+
+        detail = self.client.get("/api/prices/history/store-quote-1", headers=headers)
+        self.assertEqual(detail.status_code, 200)
+        deleted = self.client.delete("/api/prices/history/store-quote-1", headers=headers)
+        self.assertEqual(deleted.status_code, 200)
+
+    def test_price_suggestion_uses_gross_margin_formula(self):
+        token = self._token()
+        response = self.client.post(
+            "/api/prices/suggestion",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"cost": 100, "target_margin": 0.20, "competitor_prices": [130, 132]},
+        )
+        self.assertEqual(response.status_code, 200)
+        result = response.get_json()
+        self.assertEqual(result["minimum_price"], 125.0)
+        self.assertEqual(result["suggested_price"], 125.0)
+        self.assertEqual(result["effective_margin"], 0.2)
+
+    def test_price_suggestion_rejects_invalid_margin(self):
+        token = self._token()
+        response = self.client.post(
+            "/api/prices/suggestion",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"cost": 100, "target_margin": 1.0, "competitor_prices": []},
+        )
+        self.assertEqual(response.status_code, 400)
+
     def test_price_search_rejects_empty_query(self):
         token = self._token()
         response = self.client.get(

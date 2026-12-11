@@ -42,6 +42,11 @@ O health check em `/api/health` confirma que a API consegue consultar o Neon. O 
 - `GET /api/state` — obtém o estado central e sua versão.
 - `PUT /api/state` — envia `{ "state": { ... }, "version": 0 }`; nova gravação exige a versão devolvida pela leitura.
 - `GET /api/health` — verificação da conexão ao banco.
+- `GET /api/prices/history?limit=200` — consulta o histórico relacional da loja autenticada (admin).
+- `POST /api/prices/history` — grava uma cotação ou lote `{ \"items\": [...] }`; IDs repetidos são ignorados.
+- `GET /api/prices/history/{id}` e `DELETE /api/prices/history/{id}` — consulta e exclui uma cotação da própria loja.
+- `DELETE /api/prices/history` — limpa o histórico da loja autenticada.
+- `POST /api/prices/suggestion` — calcula preço sugerido com margem bruta-alvo e preços concorrentes.
 
 O primeiro `PUT` usa versão `0`. Atualizações de versões antigas recebem HTTP 409; a PWA preserva a cópia local e mostra uma mensagem para recarregar e resolver a divergência.
 
@@ -49,7 +54,7 @@ O primeiro `PUT` usa versão `0`. Atualizações de versões antigas recebem HTT
 
 O banco possui tabelas relacionais para produtos e estoque, clientes e fidelidade, fornecedores e pedidos de compra, vendas e itens, sessões de caixa, movimentos de estoque e histórico de preços. Cada registro operacional é associado à loja.
 
-Nesta etapa, a PWA ainda envia e recebe o estado completo em `store_state` para preservar o funcionamento offline e a compatibilidade atual. As tabelas relacionais estão criadas e modeladas, mas as rotas atuais ainda não projetam automaticamente o snapshot nessas tabelas. As senhas ficam somente na tabela de usuários, protegidas por hash.
+A PWA continua usando `store_state` para preservar a compatibilidade e o funcionamento offline. A Inteligência de Preços também possui endpoints próprios que gravam e consultam `price_history` diretamente. Registros legados podem ser migrados pelo frontend a partir do cache local/snapshot. O vínculo com produto é mantido no payload original; a FK `product_id` só é preenchida quando o produto relacional existe na mesma loja. As senhas ficam somente na tabela de usuários, protegidas por hash.
 
 
 ## Segurança e limites da sincronização atual

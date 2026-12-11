@@ -40,7 +40,7 @@ jobs:
 
       - name: Check JavaScript syntax
         run: |
-          for file in js/app.js js/api-client.js js/modules/auth.js service-worker.js; do
+          for file in js/app.js js/api-client.js js/modules/auth.js js/modules/price-intelligence.js service-worker.js; do
             node --check "$file"
           done
 

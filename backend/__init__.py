@@ -1,7 +1,8 @@
 """Flask API for GST Market, backed by PostgreSQL/Neon."""
 import json
 import os
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request as UrlRequest, urlopen
@@ -68,7 +69,7 @@ def create_app(test_config=None):
          allow_headers=["Content-Type", "Authorization", "If-Match"],
          methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
 
-    from .models import Store, StoreState, User  # register SQLAlchemy models
+    from .models import PriceHistory, Product, Store, StoreState, User  # register SQLAlchemy models
 
     @app.get("/api/health")
     def health():
@@ -181,6 +182,192 @@ def create_app(test_config=None):
             })
 
         return jsonify(query=query, provider="Mercado Livre", results=results), 200
+
+
+    def serialize_price_history(item):
+        raw = item.raw_data if isinstance(item.raw_data, dict) else {}
+        return {
+            "id": item.id,
+            "productName": item.product_name,
+            "price": float(item.price),
+            "store": item.source or "Mercado Livre",
+            "date": item.observed_at.isoformat(),
+            "productId": raw.get("productId"),
+            "source": item.source,
+        }
+
+    def parse_observed_at(value):
+        if not value:
+            return datetime.now(timezone.utc)
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+        except (TypeError, ValueError):
+            raise ValueError("Data da cotação inválida.")
+
+    @app.route("/api/prices/history", methods=["GET", "POST", "DELETE"])
+    @jwt_required()
+    def price_history_collection():
+        user = authenticated_user()
+        if not user:
+            return jsonify(error="Sessão inválida."), 401
+        if user.role != "admin":
+            return jsonify(error="Acesso restrito a administradores."), 403
+
+        if request.method == "GET":
+            try:
+                limit = min(max(int(request.args.get("limit", 200)), 1), 200)
+            except (TypeError, ValueError):
+                return jsonify(error="Parâmetro limit inválido."), 400
+            query = PriceHistory.query.filter_by(store_id=user.store_id)
+            items = query.order_by(PriceHistory.observed_at.desc()).limit(limit).all()
+            serialized = [serialize_price_history(item) for item in items]
+            product_id = request.args.get("product_id")
+            if product_id:
+                serialized = [item for item in serialized if item.get("productId") == product_id]
+            return jsonify(items=serialized), 200
+
+        if request.method == "DELETE":
+            try:
+                PriceHistory.query.filter_by(store_id=user.store_id).delete(synchronize_session=False)
+                db.session.commit()
+                return jsonify(deleted=True), 200
+            except Exception:
+                db.session.rollback()
+                app.logger.exception("Price history clear failed")
+                return jsonify(error="Não foi possível limpar o histórico remoto."), 500
+
+        body = request.get_json(silent=True) or {}
+        items = body.get("items") if isinstance(body, dict) and "items" in body else [body]
+        if not isinstance(items, list) or len(items) > 200:
+            return jsonify(error="Envie até 200 registros em items."), 400
+
+        created = 0
+        try:
+            for entry in items:
+                if not isinstance(entry, dict):
+                    return jsonify(error="Cada cotação deve ser um objeto."), 400
+                name = str(entry.get("productName") or entry.get("title") or "").strip()
+                if not name or len(name) > 200:
+                    return jsonify(error="Nome do produto obrigatório (máximo 200 caracteres)."), 400
+                try:
+                    price = Decimal(str(entry.get("price"))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                except (InvalidOperation, TypeError, ValueError):
+                    return jsonify(error="Preço inválido."), 400
+                if not price.is_finite() or price <= 0:
+                    return jsonify(error="O preço deve ser maior que zero."), 400
+
+                record_id = str(entry.get("id") or "").strip()
+                if not record_id:
+                    import uuid
+                    record_id = str(uuid.uuid4())
+                if len(record_id) > 100:
+                    return jsonify(error="Identificador da cotação inválido."), 400
+                if PriceHistory.query.filter_by(store_id=user.store_id, id=record_id).first():
+                    continue
+
+                raw = dict(entry)
+                requested_product_id = str(entry.get("productId") or "").strip() or None
+                linked_product = None
+                if requested_product_id:
+                    linked_product = Product.query.filter_by(
+                        id=requested_product_id, store_id=user.store_id
+                    ).first()
+
+                source = str(entry.get("source") or entry.get("store") or "Mercado Livre").strip()[:160]
+                try:
+                    observed_at = parse_observed_at(entry.get("date") or entry.get("observed_at"))
+                except ValueError as error:
+                    return jsonify(error=str(error)), 400
+
+                db.session.add(PriceHistory(
+                    id=record_id,
+                    store_id=user.store_id,
+                    product_id=linked_product.id if linked_product else None,
+                    product_name=name,
+                    price=price,
+                    source=source,
+                    observed_at=observed_at,
+                    raw_data=raw,
+                ))
+                created += 1
+
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            app.logger.exception("Price history save failed")
+            return jsonify(error="Não foi possível salvar o histórico de preços."), 500
+
+        return jsonify(created=created, received=len(items)), 201
+
+    @app.get("/api/prices/history/<string:history_id>")
+    @jwt_required()
+    def price_history_detail(history_id):
+        user = authenticated_user()
+        if not user:
+            return jsonify(error="Sessão inválida."), 401
+        if user.role != "admin":
+            return jsonify(error="Acesso restrito a administradores."), 403
+        item = PriceHistory.query.filter_by(id=history_id, store_id=user.store_id).first()
+        if not item:
+            return jsonify(error="Cotação não encontrada."), 404
+        return jsonify(item=serialize_price_history(item)), 200
+
+    @app.delete("/api/prices/history/<string:history_id>")
+    @jwt_required()
+    def delete_price_history_item(history_id):
+        user = authenticated_user()
+        if not user:
+            return jsonify(error="Sessão inválida."), 401
+        if user.role != "admin":
+            return jsonify(error="Acesso restrito a administradores."), 403
+        item = PriceHistory.query.filter_by(id=history_id, store_id=user.store_id).first()
+        if not item:
+            return jsonify(error="Cotação não encontrada."), 404
+        db.session.delete(item)
+        db.session.commit()
+        return jsonify(deleted=True), 200
+
+    @app.post("/api/prices/suggestion")
+    @jwt_required()
+    def price_suggestion():
+        user = authenticated_user()
+        if not user:
+            return jsonify(error="Sessão inválida."), 401
+        if user.role != "admin":
+            return jsonify(error="Acesso restrito a administradores."), 403
+        body = request.get_json(silent=True) or {}
+        try:
+            cost = Decimal(str(body.get("cost", 0)))
+            margin = Decimal(str(body.get("target_margin", 0.20)))
+            current_price = Decimal(str(body.get("current_price", 0)))
+            competitors = body.get("competitor_prices") or []
+            if not isinstance(competitors, list) or len(competitors) > 100:
+                raise ValueError
+            prices = [Decimal(str(value)) for value in competitors]
+            if any(not value.is_finite() or value <= 0 for value in prices):
+                raise ValueError
+            if not cost.is_finite() or cost < 0 or not margin.is_finite() or margin < 0 or margin >= 1:
+                raise ValueError
+            if not current_price.is_finite() or current_price < 0:
+                raise ValueError
+        except (InvalidOperation, TypeError, ValueError):
+            return jsonify(error="Informe custo, margem e preços concorrentes válidos."), 400
+
+        margin_floor = (cost / (Decimal("1") - margin)) if cost > 0 else Decimal("0")
+        lowest = min(prices) if prices else Decimal("0")
+        competitive_target = max(Decimal("0"), lowest - Decimal("0.05")) if lowest else Decimal("0")
+        suggested = max(margin_floor, competitive_target) if (margin_floor or competitive_target) else current_price
+        quantize = lambda value: value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        effective_margin = ((suggested - cost) / suggested) if suggested > 0 and cost > 0 else None
+        return jsonify(
+            suggested_price=float(quantize(suggested)),
+            minimum_price=float(quantize(margin_floor)),
+            market_lowest=float(quantize(lowest)),
+            target_margin=float(margin),
+            effective_margin=float(quantize(effective_margin)) if effective_margin is not None else None,
+            comparable_count=len(prices),
+        ), 200
 
     @app.get("/api/state")
     @jwt_required()
