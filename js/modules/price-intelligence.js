@@ -429,7 +429,7 @@ window.priceIntelligence = (function () {
         try {
             // AbortController para timeout — compatível com Chrome/Android antigo
             const controller = new AbortController();
-            timeoutId = setTimeout(() => controller.abort(), 10000); // 10s
+            timeoutId = setTimeout(() => controller.abort(), 15000); // 15s
 
             if (!window.gstApi?.isConfigured()) {
                 throw new Error('Configure a URL do backend em js/api-config.js para ativar a pesquisa.');
@@ -583,7 +583,7 @@ window.priceIntelligence = (function () {
         });
     }
 
-    function showComparisonGraph(product, marketItem) {
+    async function showComparisonGraph(product, marketItem) {
         const analysisCard = document.getElementById('analysis-card');
         if (!analysisCard) return;
         analysisCard.style.display = 'block';
@@ -597,13 +597,28 @@ window.priceIntelligence = (function () {
             : 0;
         const lowestMarketPrice = marketPrices.length ? Math.min(...marketPrices) : 0;
         const cost = Number(product.cost) || 0;
-        const marginFloor = cost > 0 ? cost * (1 + DEFAULT_MIN_MARGIN) : 0.01;
-        const competitiveTarget = lowestMarketPrice > 0
-            ? Math.max(0.01, lowestMarketPrice - COMPETITIVE_UNDERCUT)
-            : 0;
-        const suggested = competitiveTarget > 0
-            ? Math.max(marginFloor, competitiveTarget)
-            : (cost > 0 ? marginFloor : ourPrice);
+        let marginFloor = cost > 0 ? cost / (1 - DEFAULT_MIN_MARGIN) : 0;
+        let suggested = Math.max(marginFloor, lowestMarketPrice > 0
+            ? Math.max(0, lowestMarketPrice - COMPETITIVE_UNDERCUT)
+            : 0);
+        if (!suggested) suggested = ourPrice;
+        if (window.gstApi?.isConfigured()) {
+            try {
+                const pricing = await window.gstApi.request('/prices/suggestion', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        cost,
+                        current_price: ourPrice,
+                        target_margin: DEFAULT_MIN_MARGIN,
+                        competitor_prices: marketPrices
+                    })
+                });
+                suggested = Number(pricing.suggested_price) || suggested;
+                marginFloor = Number(pricing.minimum_price) || marginFloor;
+            } catch (error) {
+                console.warn('[priceIntelligence] Pricing Engine indisponível; usando cálculo local:', error);
+            }
+        }
         const noHistoryWarning = marketPrices.length < 2;
 
         const warningEl = document.getElementById('analysis-no-history');
@@ -764,7 +779,7 @@ window.priceIntelligence = (function () {
      * Salva resultado no histórico pelo índice de currentResults.
      * @param {number} index
      */
-    function saveResult(index) {
+    async function saveResult(index) {
         const item = currentResults[index];
         if (!item) return;
 
@@ -778,8 +793,8 @@ window.priceIntelligence = (function () {
             productId:   null
         });
 
-        saveToHistory(history);
-        window.utils.showToast('Preço salvo no histórico', 'success');
+        const synced = await saveToHistory(history);
+        window.utils.showToast(synced ? 'Preço salvo e sincronizado no banco' : 'Preço salvo localmente; sincronização pendente', synced ? 'success' : 'warning');
         loadHistory();
 
         // [FIX] Re-renderiza sem chamar search() — evita nova requisição à API
@@ -828,7 +843,7 @@ window.priceIntelligence = (function () {
                 }
                 return productId;
             }
-        }).then((result) => {
+        }).then(async (result) => {
             if (!result.isConfirmed) return;
 
             const productId = result.value;
@@ -842,8 +857,8 @@ window.priceIntelligence = (function () {
                 productId:   productId
             });
 
-            saveToHistory(history);
-            window.utils.showToast('Preço vinculado e salvo!', 'success');
+            const synced = await saveToHistory(history);
+            window.utils.showToast(synced ? 'Preço vinculado e sincronizado!' : 'Preço vinculado localmente; sincronização pendente', synced ? 'success' : 'warning');
             loadHistory();
 
             const product = products.find(p => p.id === productId);
@@ -865,12 +880,34 @@ window.priceIntelligence = (function () {
         });
     }
 
-    function loadHistory() {
+    async function loadHistory() {
         const historyBody = document.getElementById('history-body');
         if (!historyBody) return;
-        historyBody._delegationAttached = false; // reseta flag para re-registrar
+        try {
+            if (window.gstApi?.isConfigured()) {
+                let response = await window.gstApi.request('/prices/history?limit=' + MAX_HISTORY);
+                let remote = Array.isArray(response.items) ? response.items : [];
+                let local = [];
+                try { local = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); } catch (_) {}
+                const remoteIds = new Set(remote.map(item => String(item.id)));
+                const pending = local.filter(item => item?.id && !remoteIds.has(String(item.id)));
+                if (pending.length) {
+                    await window.gstApi.request('/prices/history', {
+                        method: 'POST',
+                        body: JSON.stringify({ items: pending.slice(-MAX_HISTORY) })
+                    });
+                    response = await window.gstApi.request('/prices/history?limit=' + MAX_HISTORY);
+                    remote = Array.isArray(response.items) ? response.items : [];
+                }
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(remote));
+                window.state?.setPriceHistory?.(remote);
+            }
+        } catch (error) {
+            console.warn('[priceIntelligence] Histórico remoto indisponível; mantendo cache local:', error);
+        }
+        historyBody._delegationAttached = false;
         historyBody.innerHTML = renderHistoryRows();
-        initHistoryEvents(); // [FIX 2] registra delegation após DOM populado
+        initHistoryEvents();
     }
 
     /**
@@ -894,12 +931,23 @@ window.priceIntelligence = (function () {
      * Mantém sempre as entradas mais recentes.
      * @param {Array} history
      */
-    function saveToHistory(history) {
+    async function saveToHistory(history) {
         const trimmed = history.length > MAX_HISTORY
             ? history.slice(-MAX_HISTORY)
             : history;
         localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
         window.state?.setPriceHistory?.(trimmed);
+        if (!window.gstApi?.isConfigured()) return false;
+        try {
+            await window.gstApi.request('/prices/history', {
+                method: 'POST',
+                body: JSON.stringify({ items: trimmed.slice(-MAX_HISTORY) })
+            });
+            return true;
+        } catch (error) {
+            console.warn('[priceIntelligence] Cotação mantida localmente; sincronização pendente:', error);
+            return false;
+        }
     }
 
     function exportHistory() {
@@ -925,19 +973,22 @@ window.priceIntelligence = (function () {
 
     function clearHistory() {
         window.utils.showConfirm('Limpar histórico?', 'Todos os preços salvos serão apagados permanentemente.')
-            .then((result) => {
-                if (result.isConfirmed) {
-                    localStorage.setItem(STORAGE_KEY, JSON.stringify([]));
-                    window.state?.setPriceHistory?.([]);
-
-                    // [FIX 3] Invalida cache em memória e sessionStorage ao limpar histórico.
-                    // Sem isso, resultados antigos permaneciam visíveis na sessão atual.
-                    searchCache = {};
-                    try { sessionStorage.removeItem('price_search_cache'); } catch (e) {}
-
-                    loadHistory();
-                    window.utils.showToast('Histórico limpo', 'info');
+            .then(async (result) => {
+                if (!result.isConfirmed) return;
+                if (window.gstApi?.isConfigured()) {
+                    try {
+                        await window.gstApi.request('/prices/history', { method: 'DELETE' });
+                    } catch (error) {
+                        window.utils.showToast('Não foi possível limpar o histórico no servidor. Nenhum dado local foi removido.', 'danger');
+                        return;
+                    }
                 }
+                localStorage.setItem(STORAGE_KEY, JSON.stringify([]));
+                window.state?.setPriceHistory?.([]);
+                searchCache = {};
+                try { sessionStorage.removeItem('price_search_cache'); } catch (e) {}
+                loadHistory();
+                window.utils.showToast('Histórico sincronizado e limpo', 'info');
             });
     }
 
