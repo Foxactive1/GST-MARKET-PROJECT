@@ -1,11 +1,19 @@
-"""Flask API for GST Market, backed by PostgreSQL/Neon."""
+"""Flask API for GST Market, backed by PostgreSQL/Neon.
+
+Price intelligence layer:
+- ``/api/prices/history``       → registro de cotações (já existia)
+- ``/api/prices/average``       → média por produto, por loja
+- ``/api/prices/average-by-region`` → média por produto, por região (Franca, Ribeirão Preto, ...)
+- ``/api/prices/external``      → enriquecimento opcional (Google Shopping via SerpAPI)
+- ``/api/price-search``         → mantido para compatibilidade, degrada graciosamente sem token ML
+"""
 import json
 import os
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import quote_plus, urlencode
 from urllib.request import Request as UrlRequest, urlopen
 
 from dotenv import load_dotenv
@@ -14,7 +22,7 @@ from flask_cors import CORS
 from flask_jwt_extended import JWTManager, create_access_token, get_jwt_identity, jwt_required
 from flask_migrate import Migrate
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import text
+from sqlalchemy import func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -24,7 +32,9 @@ migrate = Migrate()
 jwt = JWTManager()
 
 
-# Mercado Livre bloqueia User-Agents "de biblioteca"; use um UA de navegador real.
+# ---------------------------------------------------------------------------
+# Constantes de integração externa
+# ---------------------------------------------------------------------------
 _BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -32,10 +42,16 @@ _BROWSER_USER_AGENT = (
 )
 
 # Cache em memória por processo (Gunicorn sync = 1 worker → cache efetivo).
-# Se você escalar para múltiplos workers, troque por Redis/Flask-Caching.
+# Se escalar para múltiplos workers, troque por Redis/Flask-Caching.
 _PRICE_SEARCH_CACHE: dict[str, tuple[float, list]] = {}
-_PRICE_SEARCH_CACHE_TTL = 300.0   # 5 minutos
-_PRICE_SEARCH_CACHE_MAX = 500     # evita crescimento ilimitado
+_PRICE_SEARCH_CACHE_TTL = 300.0
+_PRICE_SEARCH_CACHE_MAX = 500
+
+_GENERIC_PRICE_CACHE: dict[str, tuple[float, list]] = {}
+_GENERIC_PRICE_CACHE_TTL = 3600.0
+_GENERIC_PRICE_CACHE_MAX = 200
+
+_SOURCE_TYPES = {"own_store", "competitor", "supplier", "market_survey"}
 
 
 def _is_production():
@@ -86,6 +102,9 @@ def create_app(test_config=None):
 
     from .models import PriceHistory, Product, Store, StoreState, User  # register SQLAlchemy models
 
+    # -----------------------------------------------------------------------
+    # Health
+    # -----------------------------------------------------------------------
     @app.get("/api/health")
     def health():
         try:
@@ -96,6 +115,9 @@ def create_app(test_config=None):
             app.logger.exception("Database health check failed")
             return jsonify(status="unavailable", database="disconnected"), 503
 
+    # -----------------------------------------------------------------------
+    # Auth
+    # -----------------------------------------------------------------------
     @app.post("/api/auth/login")
     def login():
         payload = request.get_json(silent=True) or {}
@@ -136,16 +158,13 @@ def create_app(test_config=None):
         user = authenticated_user()
         return user.store_id if user else None
 
+    # -----------------------------------------------------------------------
+    # Mercado Livre (compatibilidade) — degrada graciosamente sem token
+    # -----------------------------------------------------------------------
     @app.get("/api/price-search")
     @jwt_required()
     def price_search():
-        """Search Mercado Livre listings through the authenticated backend.
-
-        Upstream failures (403/401/429/timeout/invalid body) are translated to a
-        ``200`` response with ``results: []`` and a human-readable ``warning``
-        so the frontend can degrade gracefully instead of treating the call as
-        a network error.
-        """
+        """Busca no Mercado Livre. Erros upstream viram 200 + warning (nunca 502)."""
         user = authenticated_user()
         if not user:
             return jsonify(error="Sessão inválida."), 401
@@ -157,12 +176,16 @@ def create_app(test_config=None):
         if len(query) > 100:
             return jsonify(error="A pesquisa deve ter no máximo 100 caracteres."), 400
 
-        # --- cache hit ---------------------------------------------------
+        manual_links = {
+            "mercadolivre": f"https://lista.mercadolivre.com.br/{quote_plus(query)}",
+            "google_shopping": f"https://www.google.com/search?tbm=shop&q={quote_plus(query)}",
+        }
+
         cache_key = query.lower()
         cached = _PRICE_SEARCH_CACHE.get(cache_key)
         if cached and time.monotonic() - cached[0] < _PRICE_SEARCH_CACHE_TTL:
             return jsonify(query=query, provider="Mercado Livre",
-                           results=cached[1], cached=True), 200
+                           results=cached[1], manual_links=manual_links, cached=True), 200
 
         url = "https://api.mercadolibre.com/sites/MLB/search?" + urlencode({"q": query, "limit": 10})
         headers = {
@@ -174,8 +197,6 @@ def create_app(test_config=None):
         if access_token:
             headers["Authorization"] = "Bearer " + access_token
 
-        # Respostas de erro upstream viram 200 + warning para o frontend
-        # renderizar "sem resultados / indisponível" em vez de estourar fetch.
         try:
             upstream_request = UrlRequest(url, headers=headers, method="GET")
             with urlopen(upstream_request, timeout=10) as upstream:
@@ -195,52 +216,44 @@ def create_app(test_config=None):
                 if error.headers else None
             )
             if error.code == 403:
-                message = (
-                    "O Mercado Livre bloqueou a pesquisa por uma política de autorização. "
-                    "Verifique as permissões da aplicação e a conta vinculada."
-                )
+                message = ("O Mercado Livre bloqueou a pesquisa por política de autorização. "
+                           "Use os links manuais para consultar.")
             elif error.code == 401:
-                message = "A credencial do Mercado Livre foi recusada. Verifique o token configurado."
+                message = "A credencial do Mercado Livre foi recusada."
             elif error.code == 429:
-                message = "O Mercado Livre limitou temporariamente as consultas. Tente novamente em instantes."
+                message = "O Mercado Livre limitou as consultas. Tente em instantes."
             else:
-                message = "O Mercado Livre recusou a pesquisa. Tente novamente mais tarde."
+                message = "O Mercado Livre recusou a pesquisa."
             app.logger.warning(
                 "Mercado Livre price search failed: status=%s code=%s blocked_by=%s request_id=%s",
                 error.code, provider_code, blocked_by, request_id,
             )
             return jsonify(
-                query=query,
-                provider="Mercado Livre",
-                results=[],
-                cached=False,
-                warning=message,
-                code=provider_code,
-                provider_status=error.code,
-                blocked_by=blocked_by,
-                request_id=request_id,
-                retry_after=error.headers.get("Retry-After") if error.headers else None,
+                query=query, provider="Mercado Livre", results=[], cached=False,
+                warning=message, code=provider_code, provider_status=error.code,
+                blocked_by=blocked_by, request_id=request_id,
+                manual_links=manual_links,
             ), 200
         except (TimeoutError, URLError):
             app.logger.warning("Mercado Livre price search unreachable: q=%r", query)
             return jsonify(
                 query=query, provider="Mercado Livre", results=[], cached=False,
-                warning="Não foi possível consultar o Mercado Livre agora. Tente novamente em instantes.",
-                code="UPSTREAM_UNREACHABLE",
+                warning="Mercado Livre indisponível agora.",
+                code="UPSTREAM_UNREACHABLE", manual_links=manual_links,
             ), 200
         except (ValueError, UnicodeDecodeError):
             app.logger.exception("Invalid response from Mercado Livre price search")
             return jsonify(
                 query=query, provider="Mercado Livre", results=[], cached=False,
-                warning="O Mercado Livre retornou uma resposta inválida.",
-                code="UPSTREAM_INVALID_RESPONSE",
+                warning="Resposta inválida do Mercado Livre.",
+                code="UPSTREAM_INVALID_RESPONSE", manual_links=manual_links,
             ), 200
         except Exception:
             app.logger.exception("Mercado Livre price search failed")
             return jsonify(
                 query=query, provider="Mercado Livre", results=[], cached=False,
                 warning="Falha ao consultar preços externos.",
-                code="UPSTREAM_ERROR",
+                code="UPSTREAM_ERROR", manual_links=manual_links,
             ), 200
 
         results = []
@@ -266,17 +279,17 @@ def create_app(test_config=None):
                 "currency_id": str(item.get("currency_id") or "BRL"),
             })
 
-        # Guarda no cache só quando a upstream respondeu (vazio ou não).
-        # Erros não entram no cache para não "grudar" uma falha por 5 min.
         if len(_PRICE_SEARCH_CACHE) >= _PRICE_SEARCH_CACHE_MAX:
             _PRICE_SEARCH_CACHE.clear()
         _PRICE_SEARCH_CACHE[cache_key] = (time.monotonic(), results)
 
-        return jsonify(query=query, provider="Mercado Livre",
-                       results=results, cached=False), 200
+        return jsonify(query=query, provider="Mercado Livre", results=results,
+                       manual_links=manual_links, cached=False), 200
 
+    # -----------------------------------------------------------------------
+    # Diagnóstico Mercado Livre (mantido)
+    # -----------------------------------------------------------------------
     def probe_mercadolivre(path, access_token):
-        """Probe an upstream endpoint and return only non-sensitive diagnostic metadata."""
         probe_headers = {
             "Accept": "application/json",
             "Accept-Language": "pt-BR,pt;q=0.9",
@@ -327,7 +340,6 @@ def create_app(test_config=None):
     @app.get("/api/admin/integrations/mercadolivre/diagnostics")
     @jwt_required()
     def mercadolivre_diagnostics():
-        """Admin-only, read-only diagnostic; never returns credentials or user profile data."""
         user = authenticated_user()
         if not user:
             return jsonify(error="Sessão inválida."), 401
@@ -347,23 +359,23 @@ def create_app(test_config=None):
             "/sites/MLB/search?" + urlencode({"q": "arroz", "limit": 1}),
             access_token,
         )
-        return jsonify(
-            provider="Mercado Livre",
-            token_configured=bool(access_token),
-            checks=checks,
-        ), 200
+        return jsonify(provider="Mercado Livre", token_configured=bool(access_token), checks=checks), 200
 
-
+    # -----------------------------------------------------------------------
+    # Price history (registro de cotações)
+    # -----------------------------------------------------------------------
     def serialize_price_history(item):
         raw = item.raw_data if isinstance(item.raw_data, dict) else {}
         return {
             "id": item.id,
             "productName": item.product_name,
             "price": float(item.price),
-            "store": item.source or "Mercado Livre",
+            "store": item.source or "—",
             "date": item.observed_at.isoformat(),
             "productId": raw.get("productId"),
             "source": item.source,
+            "observedCity": getattr(item, "observed_city", None),
+            "sourceType": getattr(item, "source_type", None),
         }
 
     def parse_observed_at(value):
@@ -444,11 +456,19 @@ def create_app(test_config=None):
                         id=requested_product_id, store_id=user.store_id
                     ).first()
 
-                source = str(entry.get("source") or entry.get("store") or "Mercado Livre").strip()[:160]
+                source = str(entry.get("source") or entry.get("store") or "—").strip()[:160]
                 try:
                     observed_at = parse_observed_at(entry.get("date") or entry.get("observed_at"))
                 except ValueError as error:
                     return jsonify(error=str(error)), 400
+
+                observed_city = str(entry.get("observedCity") or entry.get("observed_city") or "").strip() or None
+                if observed_city and len(observed_city) > 80:
+                    return jsonify(error="Cidade de observação muito longa (máximo 80)."), 400
+
+                source_type = str(entry.get("sourceType") or entry.get("source_type") or "").strip() or None
+                if source_type and source_type not in _SOURCE_TYPES:
+                    return jsonify(error=f"sourceType inválido. Use: {sorted(_SOURCE_TYPES)}"), 400
 
                 db.session.add(PriceHistory(
                     id=record_id,
@@ -458,6 +478,8 @@ def create_app(test_config=None):
                     price=price,
                     source=source,
                     observed_at=observed_at,
+                    observed_city=observed_city,
+                    source_type=source_type,
                     raw_data=raw,
                 ))
                 created += 1
@@ -498,6 +520,234 @@ def create_app(test_config=None):
         db.session.commit()
         return jsonify(deleted=True), 200
 
+    # -----------------------------------------------------------------------
+    # Média por produto (agregação simples)
+    # -----------------------------------------------------------------------
+    @app.get("/api/prices/average")
+    @jwt_required()
+    def price_average():
+        """Preço médio, mínimo e máximo por produto, calculado do histórico local."""
+        user = authenticated_user()
+        if not user:
+            return jsonify(error="Sessão inválida."), 401
+
+        product_name = str(request.args.get("product", "")).strip()
+        if len(product_name) < 2:
+            return jsonify(error="Informe ao menos 2 caracteres do produto."), 400
+
+        try:
+            days = min(max(int(request.args.get("days", 30)), 1), 365)
+        except (TypeError, ValueError):
+            return jsonify(error="Parâmetro days inválido."), 400
+
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+        pattern = f"%{product_name.lower()}%"
+
+        rows = (
+            db.session.query(
+                PriceHistory.product_name,
+                func.avg(PriceHistory.price).label("avg_price"),
+                func.min(PriceHistory.price).label("min_price"),
+                func.max(PriceHistory.price).label("max_price"),
+                func.count(PriceHistory.id).label("samples"),
+            )
+            .filter(
+                PriceHistory.store_id == user.store_id,
+                PriceHistory.observed_at >= since,
+                func.lower(PriceHistory.product_name).like(pattern),
+            )
+            .group_by(PriceHistory.product_name)
+            .order_by(func.count(PriceHistory.id).desc())
+            .limit(20)
+            .all()
+        )
+
+        items = [
+            {
+                "productName": row.product_name,
+                "avgPrice": round(float(row.avg_price), 2),
+                "minPrice": round(float(row.min_price), 2),
+                "maxPrice": round(float(row.max_price), 2),
+                "samples": row.samples,
+            }
+            for row in rows
+        ]
+
+        return jsonify(
+            product=product_name,
+            period_days=days,
+            items=items,
+            has_data=bool(items),
+            hint=None if items else (
+                f"Nenhum preço registrado nos últimos {days} dias. "
+                "Registre cotações em /api/prices/history."
+            ),
+        ), 200
+
+    # -----------------------------------------------------------------------
+    # Média por região (Franca, Ribeirão Preto, ...)
+    # -----------------------------------------------------------------------
+    @app.get("/api/prices/average-by-region")
+    @jwt_required()
+    def price_average_by_region():
+        """Compara preço médio/mín/máx de um produto entre regiões.
+
+        Query params:
+            product      (obrigatório) — substring do nome do produto
+            regions      (opcional)    — CSV: "Franca,Ribeirão Preto"
+            days         (opcional)    — janela em dias, default 30
+            source_type  (opcional)    — own_store|competitor|supplier|market_survey
+        """
+        user = authenticated_user()
+        if not user:
+            return jsonify(error="Sessão inválida."), 401
+
+        product = str(request.args.get("product", "")).strip()
+        if len(product) < 2:
+            return jsonify(error="Informe ao menos 2 caracteres do produto."), 400
+
+        try:
+            days = min(max(int(request.args.get("days", 30)), 1), 365)
+        except (TypeError, ValueError):
+            return jsonify(error="days inválido."), 400
+
+        regions_param = request.args.get("regions", "").strip()
+        wanted_regions = [r.strip() for r in regions_param.split(",") if r.strip()] or None
+        source_type = (request.args.get("source_type") or "").strip() or None
+        if source_type and source_type not in _SOURCE_TYPES:
+            return jsonify(error=f"source_type inválido. Use: {sorted(_SOURCE_TYPES)}"), 400
+
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+
+        # Se observed_city for NULL, herda a cidade da loja.
+        region_expr = func.coalesce(PriceHistory.observed_city, Store.city)
+
+        q = (
+            db.session.query(
+                region_expr.label("region"),
+                func.avg(PriceHistory.price).label("avg_price"),
+                func.min(PriceHistory.price).label("min_price"),
+                func.max(PriceHistory.price).label("max_price"),
+                func.count(PriceHistory.id).label("samples"),
+            )
+            .join(Store, Store.id == PriceHistory.store_id)
+            .filter(
+                PriceHistory.store_id == user.store_id,
+                PriceHistory.observed_at >= since,
+                func.lower(PriceHistory.product_name).like(f"%{product.lower()}%"),
+                region_expr.isnot(None),
+            )
+        )
+        if wanted_regions:
+            q = q.filter(region_expr.in_(wanted_regions))
+        if source_type:
+            q = q.filter(PriceHistory.source_type == source_type)
+
+        rows = q.group_by(region_expr).order_by(region_expr).all()
+
+        by_region = [
+            {
+                "region": row.region,
+                "avgPrice": round(float(row.avg_price), 2),
+                "minPrice": round(float(row.min_price), 2),
+                "maxPrice": round(float(row.max_price), 2),
+                "samples": row.samples,
+            }
+            for row in rows
+        ]
+
+        spread = None
+        if len(by_region) >= 2:
+            avgs = [r["avgPrice"] for r in by_region]
+            spread = {
+                "diff_abs": round(max(avgs) - min(avgs), 2),
+                "diff_pct": round((max(avgs) - min(avgs)) / min(avgs) * 100, 1) if min(avgs) > 0 else None,
+            }
+
+        return jsonify(
+            product=product,
+            period_days=days,
+            source_type=source_type,
+            regions=by_region,
+            spread=spread,
+            has_data=bool(by_region),
+            hint=None if by_region else (
+                f"Sem cotações de '{product}' nas regiões solicitadas no período de {days} dias."
+            ),
+        ), 200
+
+    # -----------------------------------------------------------------------
+    # Enriquecimento externo (Google Shopping via SerpAPI — OPCIONAL)
+    # -----------------------------------------------------------------------
+    @app.get("/api/prices/external")
+    @jwt_required()
+    def price_external():
+        """Consulta externa opcional. Sem chave, devolve apenas os links manuais."""
+        user = authenticated_user()
+        if not user:
+            return jsonify(error="Sessão inválida."), 401
+
+        query = str(request.args.get("q", "")).strip()
+        if len(query) < 2:
+            return jsonify(error="Informe ao menos 2 caracteres."), 400
+
+        manual_links = {
+            "mercadolivre": f"https://lista.mercadolivre.com.br/{quote_plus(query)}",
+            "google_shopping": f"https://www.google.com/search?tbm=shop&q={quote_plus(query)}",
+        }
+
+        serpapi_key = os.getenv("SERPAPI_KEY", "").strip()
+        if not serpapi_key:
+            return jsonify(
+                query=query, provider="google_shopping", results=[],
+                manual_links=manual_links,
+                warning="Consulta externa não configurada. Use os links manuais.",
+                code="PROVIDER_NOT_CONFIGURED",
+            ), 200
+
+        cache_key = query.lower()
+        cached = _GENERIC_PRICE_CACHE.get(cache_key)
+        if cached and time.monotonic() - cached[0] < _GENERIC_PRICE_CACHE_TTL:
+            return jsonify(query=query, provider="google_shopping",
+                           results=cached[1], manual_links=manual_links, cached=True), 200
+
+        try:
+            serp_url = "https://serpapi.com/search.json?" + urlencode({
+                "engine": "google_shopping", "q": query,
+                "gl": "br", "hl": "pt-br", "num": 10,
+                "api_key": serpapi_key,
+            })
+            with urlopen(UrlRequest(serp_url, headers={"User-Agent": _BROWSER_USER_AGENT}), timeout=12) as r:
+                payload = json.loads(r.read().decode("utf-8"))
+        except Exception:
+            app.logger.exception("SerpAPI search failed")
+            return jsonify(query=query, provider="google_shopping", results=[],
+                           manual_links=manual_links,
+                           warning="Consulta externa indisponível agora.",
+                           code="UPSTREAM_ERROR"), 200
+
+        results = [
+            {
+                "title": str(item.get("title") or "")[:240],
+                "price": float(item.get("extracted_price") or 0),
+                "source": str(item.get("source") or "Google Shopping"),
+                "link": str(item.get("product_link") or ""),
+                "thumbnail": str(item.get("thumbnail") or ""),
+            }
+            for item in payload.get("shopping_results", [])
+            if item.get("extracted_price")
+        ]
+
+        if len(_GENERIC_PRICE_CACHE) >= _GENERIC_PRICE_CACHE_MAX:
+            _GENERIC_PRICE_CACHE.clear()
+        _GENERIC_PRICE_CACHE[cache_key] = (time.monotonic(), results)
+
+        return jsonify(query=query, provider="google_shopping",
+                       results=results, manual_links=manual_links, cached=False), 200
+
+    # -----------------------------------------------------------------------
+    # Sugestão de preço
+    # -----------------------------------------------------------------------
     @app.post("/api/prices/suggestion")
     @jwt_required()
     def price_suggestion():
@@ -539,6 +789,9 @@ def create_app(test_config=None):
             comparable_count=len(prices),
         ), 200
 
+    # -----------------------------------------------------------------------
+    # State (key-value JSON com versionamento)
+    # -----------------------------------------------------------------------
     @app.get("/api/state")
     @jwt_required()
     def get_state():
@@ -562,8 +815,6 @@ def create_app(test_config=None):
         if not store_id:
             return jsonify(error="Sessão inválida."), 401
 
-        # Lock the parent row too: unlike a missing StoreState row, the Store
-        # already exists, so PostgreSQL can serialize concurrent first writes.
         store = Store.query.filter_by(id=store_id).with_for_update().first()
         if not store:
             return jsonify(error="Loja não encontrada."), 401
@@ -592,6 +843,9 @@ def create_app(test_config=None):
             return jsonify(error="Não foi possível salvar no banco."), 500
         return jsonify(version=row.version, updated_at=row.updated_at.isoformat()), 200
 
+    # -----------------------------------------------------------------------
+    # Error handlers
+    # -----------------------------------------------------------------------
     @app.errorhandler(413)
     def too_large(_error):
         return jsonify(error="O corpo da requisição excede 16 MB."), 413
@@ -601,6 +855,9 @@ def create_app(test_config=None):
         db.session.rollback()
         return jsonify(error="Erro interno do servidor."), 500
 
+    # -----------------------------------------------------------------------
+    # CLI
+    # -----------------------------------------------------------------------
     @app.cli.command("create-admin")
     def create_admin():
         """Create the first store and administrator from interactive prompts."""
@@ -609,19 +866,20 @@ def create_app(test_config=None):
         if db.session.scalar(select(User.id).limit(1)):
             raise SystemExit("Já existe usuário cadastrado. Crie usuários adicionais pelo comando create-user.")
         store_name = input("Nome do mercado: ").strip()
+        city = input("Cidade da loja (ex: Franca): ").strip() or None
         username = input("Usuário administrador: ").strip().lower()
         name = input("Nome do administrador: ").strip()
         email = input("E-mail (opcional): ").strip() or None
         password = getpass.getpass("Senha (mínimo 12 caracteres): ")
         if not store_name or not username or not name or len(password) < 12:
             raise SystemExit("Mercado, usuário e nome são obrigatórios; senha deve ter ao menos 12 caracteres.")
-        store = Store(name=store_name)
+        store = Store(name=store_name, city=city)
         db.session.add(store)
         db.session.flush()
         db.session.add(User(store_id=store.id, username=username, name=name, email=email,
                             password_hash=generate_password_hash(password), role="admin"))
         db.session.commit()
-        print("Administrador criado para o mercado:", store.name)
+        print("Administrador criado para o mercado:", store.name, "—", store.city or "(sem cidade)")
 
     @app.cli.command("create-user")
     def create_user():
