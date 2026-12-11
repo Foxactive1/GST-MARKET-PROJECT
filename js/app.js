@@ -222,6 +222,12 @@ view = user.role === 'admin'
 
 currentView = view;
 
+// Alterna containers sem substituir #mainContent: os módulos permanecem montados.
+const activeContainerId = view === 'login' ? 'view-login' : `view-${view}`;
+document.querySelectorAll('#mainContent > [id^="view-"]').forEach(container => {
+  container.style.display = container.id === activeContainerId ? '' : 'none';
+});
+
 // Oculta subnav e breadcrumb na view de login
 const subnav = document.getElementById('subnavDesktop');
 const breadcrumb = document.getElementById('breadcrumb');
@@ -272,7 +278,16 @@ ERRO DE MÓDULO
 
 function renderModuleError(view){
 
-document.getElementById('mainContent').innerHTML = `
+const main = document.getElementById('mainContent');
+if (!main) return;
+const targetId = `view-${view}`;
+let target = document.getElementById(targetId);
+if (!target) {
+  target = document.createElement('div');
+  target.id = targetId;
+  main.appendChild(target);
+}
+target.innerHTML = `
 
 <div class="container mt-4">
 
