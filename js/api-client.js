@@ -6,6 +6,11 @@ window.gstApi = (function () {
   let saveTimer = null;
   let lastConflictToast = false;
 
+  // ← NOVO: bloqueia saves até restoreState concluir.
+  // Evita que migrações do state.js (ex.: pdv-cashier-session) sobrescrevam
+  // o servidor com um state parcialmente vazio antes do GET /state rodar.
+  let bootRestoreCompleted = false;
+
   function baseUrl() {
     const configured = String(window.GST_API_BASE_URL || '').trim().replace(/\/+$/, '');
     if (!configured) return '';
@@ -57,27 +62,47 @@ window.gstApi = (function () {
     return request('/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) });
   }
 
+  // ← ALTERADO: marca bootRestoreCompleted=true em TODOS os caminhos de saída,
+  // não só no sucesso. Se o servidor estiver offline, o app precisa continuar
+  // salvando (offline-first) e sincronizar quando a conexão voltar.
   async function restoreState() {
     try {
       const result = await request('/state');
       version = Number.isInteger(result.version) ? result.version : 0;
+
       if (result.state && window.state?.replaceFromServer) {
         window.state.replaceFromServer(result.state);
+        bootRestoreCompleted = true;
+        console.log('[GST API] Estado restaurado do servidor. Versão:', version);
         return true;
       }
+
+      // Servidor vazio → envia o state local como baseline inicial
       queueStateSave(window.state?.get?.());
+      bootRestoreCompleted = true;
+      console.log('[GST API] Servidor sem estado — enviando baseline local.');
       return false;
     } catch (error) {
       if (!error.status) {
-        console.warn('[GST API] Usando dados locais até a conexão voltar.');
+        // Erro de rede: app segue offline-first com o localStorage
+        console.warn('[GST API] Servidor indisponível, usando dados locais até reconectar.');
+        bootRestoreCompleted = true;
         return false;
       }
+      // Erro HTTP (401, 500 etc.) → propaga para o chamador decidir
       throw error;
     }
   }
 
   function queueStateSave(state) {
     if (!isConfigured() || !readAuth() || !state) return;
+
+    // ← NOVO: sem restore, sem save. Evita sobrescrever o servidor.
+    if (!bootRestoreCompleted) {
+      console.warn('[GST API] Save bloqueado — restoreState ainda não concluiu.');
+      return;
+    }
+
     const snapshot = JSON.parse(JSON.stringify(state));
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
@@ -98,7 +123,10 @@ window.gstApi = (function () {
       if (error.status === 409) {
         version = Number.isInteger(error.version) ? error.version : version;
         if (!lastConflictToast) {
-          window.utils?.showToast?.('Os dados foram alterados em outra sessão. Recarregue antes de continuar.', 'warning');
+          window.utils?.showToast?.(
+            'Os dados foram alterados em outra sessão. Recarregue antes de continuar.',
+            'warning'
+          );
           lastConflictToast = true;
         }
         return;
@@ -109,14 +137,30 @@ window.gstApi = (function () {
 
   function clearSession() {
     version = 0;
+    bootRestoreCompleted = false; // ← NOVO: próximo login precisa restaurar de novo
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = null;
     lastConflictToast = false;
   }
 
   window.addEventListener('online', () => {
-    if (isConfigured() && readAuth()) queueStateSave(window.state?.get?.());
+    if (isConfigured() && readAuth() && bootRestoreCompleted) {
+      queueStateSave(window.state?.get?.());
+    }
   });
 
-  return { isConfigured, request, login, restoreState, queueStateSave, clearSession };
+  // ← NOVO: expõe o flag para debug
+  function isBootRestored() {
+    return bootRestoreCompleted;
+  }
+
+  return {
+    isConfigured,
+    request,
+    login,
+    restoreState,
+    queueStateSave,
+    clearSession,
+    isBootRestored // ← NOVO
+  };
 })();
