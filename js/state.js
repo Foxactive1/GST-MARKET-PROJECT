@@ -1,15 +1,24 @@
 /**
  * ============================================================================
- * ESTADO CENTRALIZADO — VERSÃO 2.1.0 (2026-03-14)
+ * ESTADO CENTRALIZADO — VERSÃO 2.2.0 (2026-12-11)
  * ============================================================================
  *
- * Novidades:
+ * Novidades 2.2.0:
+ * - Persistência local em IndexedDB (window.gstIDB, js/idb-store.js — carregar ANTES deste arquivo).
+ * - state.ready: Promise resolvida quando o estado foi lido do IndexedDB.
+ *   Nada é gravado antes disso (evita sobrescrever o banco com estado vazio).
+ * - Migração automática do localStorage ('supermarket-state') na 1ª execução,
+ *   com conferência da gravação antes de apagar a cópia antiga.
+ * - Fallback para localStorage (com LZString) se o IndexedDB não estiver disponível.
+ * - O envio ao servidor só é enfileirado depois que o backup local foi gravado.
+ *
+ * Novidades 2.1.0:
  * - Métodos setPdvSession, setSuspendedSales, setFavorites para o módulo PDV.
  * - Migração automática de dados legados (pdv-cashier-session, pdv-suspended-sales,
  *   pdv-favorite-products) para dentro do estado central.
  *
  * @author Dione Castro Alves - InNovaIdeia
- * @version 2.1.0
+ * @version 2.2.0
  */
 
 window.state = (function() {
@@ -51,10 +60,13 @@ window.state = (function() {
     };
 
     // =========================================================================
-    // CARREGAR ESTADO SALVO + DESCOMPRESSÃO + MIGRAÇÃO
+    // CARREGAR ESTADO LEGADO (localStorage) — usado na migração e como fallback
+    // O estado "oficial" é lido do IndexedDB em hydrate(), mais abaixo.
     // =========================================================================
 
-    var savedRaw = localStorage.getItem('supermarket-state');
+    var STATE_KEY = 'supermarket-state';
+
+    var savedRaw = localStorage.getItem(STATE_KEY);
     var savedState = null;
 
     if (savedRaw) {
@@ -89,6 +101,13 @@ window.state = (function() {
     state.products = (state.products || []).map(function(p) {
         return { ...defaultProductFields, ...p };
     });
+
+    // =========================================================================
+    // CONTROLE DE PERSISTÊNCIA (IndexedDB)
+    // =========================================================================
+    var hydrated = false;          // true depois de ler o IndexedDB
+    var idbOk = false;             // false => fallback em localStorage
+    var persistRequested = false;  // persist() pedido antes do hydrate
 
     // =========================================================================
     // MIGRAÇÃO DE DADOS LEGADOS DO PDV (LOCALSTORAGE PARA O STATE)
@@ -131,8 +150,9 @@ window.state = (function() {
         }
 
         // Se qualquer migração ocorreu, força persistência
+        // (antes do hydrate, o pedido fica na fila e é atendido logo depois dele)
         if (oldSession || oldSuspended || oldFavs) {
-            persist(); // persist será definida adiante, mas já podemos chamar aqui
+            persist();
         }
     }
 
@@ -157,26 +177,53 @@ window.state = (function() {
     var saveTimeout = null;
     var PERSIST_DELAY = 200;
 
+    /** Fallback: grava no localStorage com compressão LZString. */
+    function writeLS() {
+        var toStore = JSON.stringify(state);
+        if (typeof LZString !== 'undefined') {
+            toStore = LZString.compress(toStore);
+        }
+        localStorage.setItem(STATE_KEY, toStore);
+    }
+
+    /**
+     * Grava o estado no armazenamento local.
+     * Retorna uma Promise que só resolve depois de gravar de verdade.
+     */
+    function writeLocal() {
+        if (!idbOk) {
+            try {
+                writeLS();
+                return Promise.resolve();
+            } catch (e) {
+                return Promise.reject(e);
+            }
+        }
+        // put() clona o objeto no momento da chamada: edições posteriores não interferem.
+        return window.gstIDB.set(STATE_KEY, state);
+    }
+
     function persist() {
+        // Antes do hydrate, gravar sobrescreveria o IndexedDB com estado vazio.
+        if (!hydrated) {
+            persistRequested = true;
+            return;
+        }
         if (saveTimeout) clearTimeout(saveTimeout);
         saveTimeout = setTimeout(function() {
-            try {
-                var toStore = JSON.stringify(state);
-                if (typeof LZString !== 'undefined') {
-                    toStore = LZString.compress(toStore);
-                }
-                localStorage.setItem('supermarket-state', toStore);
+            saveTimeout = null;
+            writeLocal().then(function() {
                 invalidateCache();
                 notifyListeners();
                 autoBackup();
+                // Só enfileira o envio depois que o backup local está no disco.
                 if (window.gstApi?.isConfigured() && window.auth?.isAuthenticated()) {
                     window.gstApi.queueStateSave(state);
                 }
-            } catch (e) {
+            }).catch(function(e) {
                 console.error('[State] Erro ao persistir estado:', e);
-            } finally {
-                saveTimeout = null;
-            }
+                window.utils?.showToast?.('Não foi possível salvar localmente (armazenamento cheio?).', 'danger');
+            });
         }, PERSIST_DELAY);
     }
 
@@ -189,6 +236,47 @@ window.state = (function() {
                 console.error('[State] Erro em listener:', e);
             }
         }
+    }
+
+    // =========================================================================
+    // HYDRATE — lê o estado do IndexedDB (ou migra do localStorage)
+    // =========================================================================
+
+    async function hydrate() {
+        try {
+            var stored = await window.gstIDB.get(STATE_KEY);
+            idbOk = true;
+
+            if (stored && typeof stored === 'object') {
+                // Caso normal: o IndexedDB é a fonte do estado local.
+                state = Object.assign(JSON.parse(JSON.stringify(initialState)), stored);
+                state.products = (state.products || []).map(function(p) {
+                    return { ...defaultProductFields, ...p };
+                });
+                invalidateCache();
+            } else {
+                // 1ª execução: migra o que foi lido do localStorage no início deste arquivo.
+                await window.gstIDB.set(STATE_KEY, state);
+                var back = await window.gstIDB.get(STATE_KEY);
+                if (back && (back.sales || []).length === (state.sales || []).length) {
+                    // Só apaga as cópias antigas depois de conferir a gravação.
+                    localStorage.removeItem(STATE_KEY);
+                    localStorage.removeItem('gst::' + STATE_KEY); // cópia criada pelo StorageService
+                    console.log('[State] Estado migrado para o IndexedDB.');
+                }
+            }
+            window.gstIDB.persist();
+        } catch (e) {
+            console.warn('[State] IndexedDB indisponível, usando localStorage:', e);
+            idbOk = false;
+        }
+
+        hydrated = true;
+        if (persistRequested) {
+            persistRequested = false;
+            persist();
+        }
+        notifyListeners();
     }
 
     // =========================================================================
@@ -501,13 +589,9 @@ window.state = (function() {
             return { ...defaultProductFields, ...p };
         });
         invalidateCache();
-        try {
-            var toStore = JSON.stringify(state);
-            if (typeof LZString !== 'undefined') toStore = LZString.compress(toStore);
-            localStorage.setItem('supermarket-state', toStore);
-        } catch (e) {
+        writeLocal().catch(function(e) {
             console.error('[State] Falha ao salvar snapshot local:', e);
-        }
+        });
         notifyListeners();
         return true;
     }
@@ -518,10 +602,16 @@ window.state = (function() {
 
     function resetToInitial() {
         if (confirm('Isso apagará todos os dados. Deseja continuar?')) {
+            if (saveTimeout) {
+                clearTimeout(saveTimeout);
+                saveTimeout = null;
+            }
             state = JSON.parse(JSON.stringify(initialState));
             invalidateCache();
-            persist();
-            window.location.reload();
+            // Recarrega só depois de gravar (o debounce antigo perdia o reset).
+            writeLocal().finally(function() {
+                window.location.reload();
+            });
         }
     }
 
@@ -600,6 +690,10 @@ window.state = (function() {
 
     // Executa migração de dados legados do PDV antes de qualquer outra coisa
     migrateLegacyPDV();
+
+    // Promise resolvida quando o estado foi lido do IndexedDB.
+    // app.js e api-client.js fazem "await window.state.ready" antes de usar o estado.
+    api.ready = hydrate();
 
     return api;
 })();
