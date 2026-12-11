@@ -18,6 +18,7 @@
 
 - [Sobre o Projeto](#-sobre-o-projeto)
 - [Features](#-features)
+- [Inteligência de Preços](#-inteligência-de-preços)
 - [Demo](#-demo)
 - [Tecnologias](#-tecnologias)
 - [Backend API com Neon](#backend-api-com-neon)
@@ -91,6 +92,14 @@
 - ✅ Gráficos em tempo real
 - ✅ Exportação PDF/Excel
 
+### 🧠 Inteligência de Preços
+- ✅ Pesquisa de preços concorrentes via backend e integração com Mercado Livre
+- ✅ Normalização dos resultados de pesquisa
+- ✅ Histórico de cotações persistido em PostgreSQL/Neon
+- ✅ Compatibilidade com histórico legado mantido no cache local e no snapshot da PWA
+- ✅ Sugestão de preço considerando margem bruta mínima e referência de mercado
+- ✅ Isolamento do histórico por loja e acesso administrativo
+
 ### ⚡ Recursos Avançados
 - ✅ **Service Worker** - Cache inteligente e modo offline
 - ✅ **Command Palette** - Navegação rápida (Ctrl+K)
@@ -137,9 +146,17 @@ Acesse a demo: [https://gst-market-project.vercel.app/](https://supermercado-pro
 
 ---
 
+## 🧠 Inteligência de Preços
+
+A Inteligência de Preços combina pesquisa de mercado, histórico de cotações e cálculo de preço sugerido. A pesquisa de concorrentes é feita pelo backend Flask; o histórico passa a ser armazenado na tabela relacional `price_history`, mantendo compatibilidade com os dados locais/snapshot já existentes.
+
+O cálculo respeita um piso de margem bruta. Para custo de R$ 100,00 e margem-alvo de 20%, por exemplo, o preço mínimo é R$ 125,00. Quando há preços concorrentes válidos, o sistema considera uma referência R$ 0,05 abaixo do menor preço encontrado, sem recomendar valor inferior ao piso de margem.
+
+A funcionalidade administrativa exige autenticação JWT e restringe as operações à loja associada ao usuário. Consulte os endpoints, parâmetros e exemplos no [guia da API](./backend/README.md#inteligência-de-preços).
+
 ## Backend API com Neon
 
-O backend Flask usa PostgreSQL no Neon para armazenar lojas, contas com senha protegida e o estado sincronizado da PWA. Configure e publique a API seguindo o [guia do backend](./backend/README.md).
+O backend Flask usa PostgreSQL no Neon para armazenar lojas, contas com senha protegida, o estado sincronizado da PWA e o histórico relacional de preços. Configure e publique a API seguindo o [guia do backend](./backend/README.md).
 
 - A API é ativada quando `GST_API_BASE_URL` em `js/api-config.js` recebe a URL HTTPS do serviço.
 - O login exige a API configurada; não há credenciais padrão ou autenticação simulada no navegador.
