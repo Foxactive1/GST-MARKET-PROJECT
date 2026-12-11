@@ -220,13 +220,12 @@ def create_app(test_config=None):
             except (TypeError, ValueError):
                 return jsonify(error="Parâmetro limit inválido."), 400
             query = PriceHistory.query.filter_by(store_id=user.store_id)
+            items = query.order_by(PriceHistory.observed_at.desc()).limit(limit).all()
+            serialized = [serialize_price_history(item) for item in items]
             product_id = request.args.get("product_id")
             if product_id:
-                query = query.filter(
-                    (PriceHistory.product_id == product_id)
-                )
-            items = query.order_by(PriceHistory.observed_at.desc()).limit(limit).all()
-            return jsonify(items=[serialize_price_history(item) for item in items]), 200
+                serialized = [item for item in serialized if item.get("productId") == product_id]
+            return jsonify(items=serialized), 200
 
         if request.method == "DELETE":
             try:
