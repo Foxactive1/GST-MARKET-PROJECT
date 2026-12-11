@@ -78,12 +78,13 @@ window.gstApi = (function () {
     return !!localStorage.getItem(CONFLICT_KEY);
   }
 
-  function markConflict(localSnapshot, remoteSnapshot, remoteVersion, reason) {
+  function markConflict(localSnapshot, remoteSnapshot, remoteVersion, reason, localOwner) {
     localStorage.setItem(CONFLICT_KEY, JSON.stringify({
       localSnapshot: localSnapshot || null,
       remoteSnapshot: remoteSnapshot || null,
       remoteVersion: Number.isInteger(remoteVersion) ? remoteVersion : null,
       storeId: currentStoreId(),
+      localOwner: localOwner || localStorage.getItem(OWNER_KEY) || null,
       reason: reason || 'VERSION_CONFLICT',
       createdAt: new Date().toISOString()
     }));
@@ -103,7 +104,7 @@ window.gstApi = (function () {
 
       if (!storeId) throw new Error('A sessão não contém o identificador da loja.');
       if (localPending && localOwner !== storeId) {
-        markConflict(localSnapshot, result.state, version, 'STORE_OWNER_MISMATCH');
+        markConflict(localSnapshot, result.state, version, 'STORE_OWNER_MISMATCH', localOwner);
         bootRestoreCompleted = true;
         window.utils?.showToast?.(
           'Há dados locais pendentes vinculados a outra loja ou sem proprietário identificado. O envio foi bloqueado para proteger os dados.',
@@ -111,7 +112,7 @@ window.gstApi = (function () {
         );
         return false;
       }
-      if (localPending && !Number.isInteger(Number(localStorage.getItem(BASE_VERSION_KEY)))) {
+      if (localPending && (localStorage.getItem(BASE_VERSION_KEY) === null || !Number.isInteger(Number(localStorage.getItem(BASE_VERSION_KEY))))) {
         markConflict(localSnapshot, result.state, version, 'UNKNOWN_BASE_VERSION');
         bootRestoreCompleted = true;
         window.utils?.showToast?.(
@@ -218,6 +219,10 @@ window.gstApi = (function () {
       if (Number(localStorage.getItem(GENERATION_KEY) || 0) === generation) {
         localStorage.removeItem(DIRTY_KEY);
         localStorage.removeItem(BASE_VERSION_KEY);
+      } else if (localStorage.getItem(DIRTY_KEY) === '1') {
+        // A geração mais nova foi editada enquanto esta versão era enviada;
+        // ela agora parte da versão que acabou de ser confirmada pelo servidor.
+        localStorage.setItem(BASE_VERSION_KEY, String(version));
       }
       if (pendingSections.length > 0) {
         localStorage.setItem(NORMALIZATION_KEY, JSON.stringify(pendingSections));
@@ -275,6 +280,7 @@ window.gstApi = (function () {
     if (!conflict || !['local', 'remote'].includes(choice)) return false;
     const selected = choice === 'local' ? conflict.localSnapshot : conflict.remoteSnapshot;
     if (!selected || !currentStoreId() || conflict.storeId !== currentStoreId()) return false;
+    if (choice === 'local' && conflict.localOwner !== currentStoreId()) return false;
     localStorage.removeItem(CONFLICT_KEY);
     localStorage.setItem(OWNER_KEY, currentStoreId());
     if (choice === 'remote') {
