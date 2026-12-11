@@ -1,0 +1,421 @@
+"""CRUD REST endpoints for GST Market business resources.
+
+Todos os endpoints:
+- Exigem JWT (@jwt_required)
+- Filtram por store_id do usuário logado (isolamento multi-tenant)
+- Só aceitam escrita para admin (role='admin')
+- Retornam {items: [...]} para listas, {item: {...}} para item único
+"""
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+from flask import Blueprint, jsonify, request
+from flask_jwt_extended import get_jwt_identity, jwt_required
+
+from . import db
+from .models import (
+    Category, Client, Inventory, Product, PurchaseOrder, PurchaseOrderItem,
+    Sale, SaleItem, StockMovement, Supplier,
+)
+
+resources = Blueprint("resources", __name__, url_prefix="/api")
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def _current_user():
+    from .models import User
+    user = db.session.get(User, get_jwt_identity())
+    if not user or not user.active or user.role not in ("admin", "operador"):
+        return None
+    return user
+
+
+def _require_admin():
+    user = _current_user()
+    if not user:
+        return None, (jsonify(error="Sessão inválida."), 401)
+    if user.role != "admin":
+        return None, (jsonify(error="Acesso restrito a administradores."), 403)
+    return user, None
+
+
+def _decimal_or_none(value):
+    if value is None or value == "":
+        return None
+    try:
+        return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+
+def _serialize_product(p):
+    return {
+        "id": p.id, "code": p.code, "nome": p.nome,
+        "category_id": p.category_id, "categoria": p.categoria,
+        "unit": p.unit,
+        "preco": float(p.preco or 0),
+        "cost": float(p.cost) if p.cost is not None else None,
+        "qtd": float(p.qtd or 0),
+        "min_stock": float(p.min_stock or 0),
+        "max_stock": float(p.max_stock) if p.max_stock is not None else None,
+        "supplier_id": p.supplier_id,
+        "expires_on": p.expires_on.isoformat() if p.expires_on else None,
+        "sold": float(p.sold or 0),
+        "active": p.active,
+        "created_at": p.created_at.isoformat() if p.created_at else None,
+        "updated_at": p.updated_at.isoformat() if p.updated_at else None,
+    }
+
+
+def _serialize_client(c):
+    return {
+        "id": c.id, "nome": c.nome, "cpf": c.cpf,
+        "phone": c.phone, "email": c.email,
+        "birth_date": c.birth_date.isoformat() if c.birth_date else None,
+        "fidelity_code": c.fidelity_code,
+        "points": c.points,
+        "total_purchases": float(c.total_purchases or 0),
+        "active": c.active,
+        "created_at": c.created_at.isoformat() if c.created_at else None,
+    }
+
+
+def _serialize_supplier(s):
+    return {
+        "id": s.id, "nome": s.nome, "cnpj": s.cnpj,
+        "phone": s.phone, "email": s.email,
+        "address": s.address, "active": s.active,
+        "created_at": s.created_at.isoformat() if s.created_at else None,
+    }
+
+
+def _serialize_category(c):
+    return {"id": c.id, "name": c.name,
+            "created_at": c.created_at.isoformat() if c.created_at else None}
+
+
+# ---------------------------------------------------------------------------
+# CATEGORIES
+# ---------------------------------------------------------------------------
+@resources.get("/categories")
+@jwt_required()
+def list_categories():
+    user = _current_user()
+    if not user:
+        return jsonify(error="Sessão inválida."), 401
+    items = Category.query.filter_by(store_id=user.store_id).order_by(Category.name).all()
+    return jsonify(items=[_serialize_category(c) for c in items])
+
+
+@resources.post("/categories")
+@jwt_required()
+def create_category():
+    user, err = _require_admin()
+    if err: return err
+    body = request.get_json(silent=True) or {}
+    name = str(body.get("name") or "").strip()
+    if not name or len(name) > 120:
+        return jsonify(error="Informe o nome da categoria (máx. 120)."), 400
+    if Category.query.filter_by(store_id=user.store_id, name=name).first():
+        return jsonify(error="Categoria já existe."), 409
+    cat = Category(store_id=user.store_id, name=name)
+    db.session.add(cat)
+    db.session.commit()
+    return jsonify(item=_serialize_category(cat)), 201
+
+
+@resources.put("/categories/<string:cid>")
+@jwt_required()
+def update_category(cid):
+    user, err = _require_admin()
+    if err: return err
+    cat = Category.query.filter_by(id=cid, store_id=user.store_id).first()
+    if not cat:
+        return jsonify(error="Categoria não encontrada."), 404
+    body = request.get_json(silent=True) or {}
+    name = str(body.get("name") or "").strip()
+    if not name or len(name) > 120:
+        return jsonify(error="Informe o nome da categoria (máx. 120)."), 400
+    cat.name = name
+    db.session.commit()
+    return jsonify(item=_serialize_category(cat))
+
+
+@resources.delete("/categories/<string:cid>")
+@jwt_required()
+def delete_category(cid):
+    user, err = _require_admin()
+    if err: return err
+    cat = Category.query.filter_by(id=cid, store_id=user.store_id).first()
+    if not cat:
+        return jsonify(error="Categoria não encontrada."), 404
+    db.session.delete(cat)
+    db.session.commit()
+    return jsonify(deleted=True)
+
+
+# ---------------------------------------------------------------------------
+# PRODUCTS
+# ---------------------------------------------------------------------------
+@resources.get("/products")
+@jwt_required()
+def list_products():
+    user = _current_user()
+    if not user:
+        return jsonify(error="Sessão inválida."), 401
+    q = Product.query.filter_by(store_id=user.store_id)
+    search = request.args.get("search", "").strip()
+    if search:
+        like = f"%{search.lower()}%"
+        q = q.filter(db.or_(db.func.lower(Product.nome).like(like),
+                            db.func.lower(Product.code).like(like)))
+    active_only = request.args.get("active", "true").lower() != "false"
+    if active_only:
+        q = q.filter_by(active=True)
+    try:
+        limit = min(max(int(request.args.get("limit", 500)), 1), 1000)
+    except (TypeError, ValueError):
+        limit = 500
+    items = q.order_by(Product.nome).limit(limit).all()
+    return jsonify(items=[_serialize_product(p) for p in items])
+
+
+@resources.get("/products/<string:pid>")
+@jwt_required()
+def get_product(pid):
+    user = _current_user()
+    if not user:
+        return jsonify(error="Sessão inválida."), 401
+    p = Product.query.filter_by(id=pid, store_id=user.store_id).first()
+    if not p:
+        return jsonify(error="Produto não encontrado."), 404
+    return jsonify(item=_serialize_product(p))
+
+
+def _apply_product_body(product, body):
+    """Aplica campos do body ao product. Retorna (ok, mensagem)."""
+    if "nome" in body:
+        nome = str(body["nome"]).strip()
+        if not nome or len(nome) > 200:
+            return False, "Nome do produto inválido (máx. 200)."
+        product.nome = nome
+    if "code" in body:
+        product.code = str(body["code"] or "").strip()[:80] or None
+    if "categoria" in body:
+        product.categoria = str(body["categoria"] or "").strip()[:120] or None
+    if "category_id" in body:
+        product.category_id = str(body["category_id"] or "").strip() or None
+    if "unit" in body:
+        product.unit = str(body["unit"] or "UN").strip()[:20]
+    if "preco" in body:
+        preco = _decimal_or_none(body["preco"])
+        if preco is None or preco < 0:
+            return False, "Preço inválido."
+        product.preco = preco
+    if "cost" in body:
+        product.cost = _decimal_or_none(body["cost"])
+    if "qtd" in body:
+        qtd = _decimal_or_none(body["qtd"])
+        if qtd is None or qtd < 0:
+            return False, "Quantidade inválida."
+        product.qtd = qtd
+    if "min_stock" in body:
+        product.min_stock = _decimal_or_none(body["min_stock"]) or Decimal("0")
+    if "max_stock" in body:
+        product.max_stock = _decimal_or_none(body["max_stock"])
+    if "supplier_id" in body:
+        product.supplier_id = str(body["supplier_id"] or "").strip() or None
+    if "active" in body:
+        product.active = bool(body["active"])
+    return True, None
+
+
+@resources.post("/products")
+@jwt_required()
+def create_product():
+    user, err = _require_admin()
+    if err: return err
+    body = request.get_json(silent=True) or {}
+    p = Product(store_id=user.store_id, nome="")
+    ok, msg = _apply_product_body(p, body)
+    if not ok:
+        return jsonify(error=msg), 400
+    if not p.nome:
+        return jsonify(error="Nome do produto obrigatório."), 400
+    if p.code and Product.query.filter_by(store_id=user.store_id, code=p.code).first():
+        return jsonify(error="Já existe produto com esse código."), 409
+    db.session.add(p)
+    db.session.commit()
+    return jsonify(item=_serialize_product(p)), 201
+
+
+@resources.put("/products/<string:pid>")
+@jwt_required()
+def update_product(pid):
+    user, err = _require_admin()
+    if err: return err
+    p = Product.query.filter_by(id=pid, store_id=user.store_id).first()
+    if not p:
+        return jsonify(error="Produto não encontrado."), 404
+    body = request.get_json(silent=True) or {}
+    ok, msg = _apply_product_body(p, body)
+    if not ok:
+        return jsonify(error=msg), 400
+    db.session.commit()
+    return jsonify(item=_serialize_product(p))
+
+
+@resources.delete("/products/<string:pid>")
+@jwt_required()
+def delete_product(pid):
+    user, err = _require_admin()
+    if err: return err
+    p = Product.query.filter_by(id=pid, store_id=user.store_id).first()
+    if not p:
+        return jsonify(error="Produto não encontrado."), 404
+    # Soft delete: preserva histórico de vendas
+    p.active = False
+    db.session.commit()
+    return jsonify(deleted=True, soft=True)
+
+
+# ---------------------------------------------------------------------------
+# CLIENTS
+# ---------------------------------------------------------------------------
+@resources.get("/clients")
+@jwt_required()
+def list_clients():
+    user = _current_user()
+    if not user:
+        return jsonify(error="Sessão inválida."), 401
+    q = Client.query.filter_by(store_id=user.store_id)
+    search = request.args.get("search", "").strip()
+    if search:
+        like = f"%{search.lower()}%"
+        q = q.filter(db.or_(db.func.lower(Client.nome).like(like),
+                            db.func.lower(Client.cpf).like(like)))
+    items = q.order_by(Client.nome).limit(500).all()
+    return jsonify(items=[_serialize_client(c) for c in items])
+
+
+@resources.post("/clients")
+@jwt_required()
+def create_client():
+    user = _current_user()
+    if not user:
+        return jsonify(error="Sessão inválida."), 401
+    body = request.get_json(silent=True) or {}
+    nome = str(body.get("nome") or "").strip()
+    if not nome or len(nome) > 160:
+        return jsonify(error="Informe o nome do cliente."), 400
+    c = Client(store_id=user.store_id, nome=nome)
+    c.cpf = str(body.get("cpf") or "").strip() or None
+    c.phone = str(body.get("phone") or "").strip() or None
+    c.email = str(body.get("email") or "").strip() or None
+    if c.cpf and Client.query.filter_by(store_id=user.store_id, cpf=c.cpf).first():
+        return jsonify(error="CPF já cadastrado."), 409
+    db.session.add(c)
+    db.session.commit()
+    return jsonify(item=_serialize_client(c)), 201
+
+
+@resources.put("/clients/<string:cid>")
+@jwt_required()
+def update_client(cid):
+    user = _current_user()
+    if not user:
+        return jsonify(error="Sessão inválida."), 401
+    c = Client.query.filter_by(id=cid, store_id=user.store_id).first()
+    if not c:
+        return jsonify(error="Cliente não encontrado."), 404
+    body = request.get_json(silent=True) or {}
+    if "nome" in body:
+        c.nome = str(body["nome"]).strip()[:160] or c.nome
+    if "phone" in body:  c.phone = str(body["phone"] or "").strip() or None
+    if "email" in body:  c.email = str(body["email"] or "").strip() or None
+    if "cpf" in body:    c.cpf = str(body["cpf"] or "").strip() or None
+    if "active" in body: c.active = bool(body["active"])
+    db.session.commit()
+    return jsonify(item=_serialize_client(c))
+
+
+@resources.delete("/clients/<string:cid>")
+@jwt_required()
+def delete_client(cid):
+    user, err = _require_admin()
+    if err: return err
+    c = Client.query.filter_by(id=cid, store_id=user.store_id).first()
+    if not c:
+        return jsonify(error="Cliente não encontrado."), 404
+    c.active = False
+    db.session.commit()
+    return jsonify(deleted=True, soft=True)
+
+
+# ---------------------------------------------------------------------------
+# SUPPLIERS
+# ---------------------------------------------------------------------------
+@resources.get("/suppliers")
+@jwt_required()
+def list_suppliers():
+    user = _current_user()
+    if not user:
+        return jsonify(error="Sessão inválida."), 401
+    items = (Supplier.query.filter_by(store_id=user.store_id)
+             .order_by(Supplier.nome).all())
+    return jsonify(items=[_serialize_supplier(s) for s in items])
+
+
+@resources.post("/suppliers")
+@jwt_required()
+def create_supplier():
+    user, err = _require_admin()
+    if err: return err
+    body = request.get_json(silent=True) or {}
+    nome = str(body.get("nome") or "").strip()
+    if not nome:
+        return jsonify(error="Informe o nome do fornecedor."), 400
+    s = Supplier(store_id=user.store_id, nome=nome)
+    s.cnpj = str(body.get("cnpj") or "").strip() or None
+    s.phone = str(body.get("phone") or "").strip() or None
+    s.email = str(body.get("email") or "").strip() or None
+    s.address = str(body.get("address") or "").strip() or None
+    if s.cnpj and Supplier.query.filter_by(store_id=user.store_id, cnpj=s.cnpj).first():
+        return jsonify(error="CNPJ já cadastrado."), 409
+    db.session.add(s)
+    db.session.commit()
+    return jsonify(item=_serialize_supplier(s)), 201
+
+
+@resources.put("/suppliers/<string:sid>")
+@jwt_required()
+def update_supplier(sid):
+    user, err = _require_admin()
+    if err: return err
+    s = Supplier.query.filter_by(id=sid, store_id=user.store_id).first()
+    if not s:
+        return jsonify(error="Fornecedor não encontrado."), 404
+    body = request.get_json(silent=True) or {}
+    if "nome" in body:    s.nome = str(body["nome"]).strip()[:160] or s.nome
+    if "phone" in body:   s.phone = str(body["phone"] or "").strip() or None
+    if "email" in body:   s.email = str(body["email"] or "").strip() or None
+    if "cnpj" in body:    s.cnpj = str(body["cnpj"] or "").strip() or None
+    if "address" in body: s.address = str(body["address"] or "").strip() or None
+    if "active" in body:  s.active = bool(body["active"])
+    db.session.commit()
+    return jsonify(item=_serialize_supplier(s))
+
+
+@resources.delete("/suppliers/<string:sid>")
+@jwt_required()
+def delete_supplier(sid):
+    user, err = _require_admin()
+    if err: return err
+    s = Supplier.query.filter_by(id=sid, store_id=user.store_id).first()
+    if not s:
+        return jsonify(error="Fornecedor não encontrado."), 404
+    s.active = False
+    db.session.commit()
+    return jsonify(deleted=True, soft=True)
