@@ -39,7 +39,7 @@ window.fornecedores = (function() {
     // ========================================
     function render() {
         if (!checkDependencies()) {
-            document.getElementById('mainContent').innerHTML = `
+            document.getElementById('view-fornecedores').innerHTML = `
                 <div class="alert alert-danger">
                     <i class="bi bi-exclamation-triangle"></i>
                     Erro ao carregar módulo Fornecedores. Dependências não encontradas.
@@ -48,7 +48,7 @@ window.fornecedores = (function() {
             return;
         }
 
-        const container = document.getElementById('mainContent');
+        const container = document.getElementById('view-fornecedores');
         const suppliers = window.state.getSuppliers() || [];
 
         container.innerHTML = `

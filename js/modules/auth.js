@@ -73,7 +73,12 @@ window.auth = (function() {
             return true;
         } catch (error) {
             if (!error.status) {
-                window.utils?.showToast?.('Sem conexão com a API. Abrindo os dados salvos neste dispositivo.', 'warning');
+                // Inicializa o sincronizador em modo offline sem substituir o backup local.
+                try { await window.gstApi.restoreState(); }
+                catch (restoreError) {
+                    console.warn('[Auth] Restauração offline adiada:', restoreError.message);
+                }
+                window.utils?.showToast?.('Sem conexão com a API. Abrindo os dados salvos neste dispositivo; a sincronização será retomada ao reconectar.', 'warning');
                 return true;
             }
             localStorage.removeItem(AUTH_KEY);
@@ -103,8 +108,14 @@ window.auth = (function() {
     function renderLogin() {
         const main = document.getElementById('mainContent');
         if (!main) return;
-
-        main.innerHTML = `
+        let loginRoot = document.getElementById('view-login');
+        if (!loginRoot) {
+            loginRoot = document.createElement('div');
+            loginRoot.id = 'view-login';
+            main.insertBefore(loginRoot, main.firstChild);
+        }
+        loginRoot.style.display = '';
+        loginRoot.innerHTML = `
             <div class="row justify-content-center">
                 <div class="col-md-6 col-lg-5">
                     <div class="card shadow-lg border-0 rounded-lg mt-5">

@@ -8,7 +8,7 @@ window.dashboard = (function() {
     
     // Renderiza dashboard completo
     function render() {
-        const container = document.getElementById('mainContent');
+        const container = document.getElementById('view-dashboard');
         const state = window.state.get();
         
         container.innerHTML = `

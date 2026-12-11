@@ -209,14 +209,14 @@ window.pedidos = (function () {
     // =========================================================================
     function render() {
         if (!checkDependencies()) {
-            const c = document.getElementById('mainContent');
+            const c = document.getElementById('view-pedidos');
             if (c) c.innerHTML = `<div class="alert alert-danger m-4">
                 <i class="bi bi-exclamation-triangle"></i> Erro ao carregar módulo Pedidos. Dependências ausentes.
             </div>`;
             return;
         }
 
-        const container = document.getElementById('mainContent');
+        const container = document.getElementById('view-pedidos');
         if (!container) return;
 
         container.innerHTML = `

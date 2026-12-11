@@ -27,7 +27,7 @@ window.clientes = (function() {
     // ========================================
     function render() {
         if (!checkDependencies()) {
-            document.getElementById('mainContent').innerHTML = `
+            document.getElementById('view-clientes').innerHTML = `
                 <div class="alert alert-danger">
                     <i class="bi bi-exclamation-triangle"></i>
                     Erro ao carregar módulo Clientes. Dependências não encontradas.
@@ -36,7 +36,7 @@ window.clientes = (function() {
             return;
         }
 
-        const container = document.getElementById('mainContent');
+        const container = document.getElementById('view-clientes');
         const state = window.state.get();
         
         container.innerHTML = `

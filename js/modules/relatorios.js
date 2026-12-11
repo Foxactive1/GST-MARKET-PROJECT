@@ -178,7 +178,7 @@ window.relatorios = (function() {
     // ========================================
     function render() {
         if (!checkDependencies()) {
-            document.getElementById('mainContent').innerHTML = `
+            document.getElementById('view-relatorios').innerHTML = `
                 <div class="alert alert-danger">
                     <i class="bi bi-exclamation-triangle"></i>
                     Erro ao carregar módulo Relatórios. Dependências não encontradas.
@@ -187,7 +187,7 @@ window.relatorios = (function() {
             return;
         }
 
-        const container = document.getElementById('mainContent');
+        const container = document.getElementById('view-relatorios');
         
         container.innerHTML = `
             <div class="fade-in">

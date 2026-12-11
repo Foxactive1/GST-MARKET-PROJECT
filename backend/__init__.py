@@ -317,10 +317,33 @@ def create_app(test_config=None):
                 row.active = bool(item.get("active", True))
                 row.raw_data = item
 
-            # Configuração de fidelidade (os lançamentos individuais serão
-            # reconciliados por eventos de venda em uma etapa complementar).
+            # Operadores podem reenviar a configuração existente, mas não criá-la
+            # nem alterar parâmetros administrativos de fidelidade.
             fidelity = payload.get("fidelity")
-            if isinstance(fidelity, dict):
+            if isinstance(fidelity, dict) and user.role != "admin":
+                config = FidelityConfig.query.filter_by(store_id=store_id).first()
+                fidelity_fields = {
+                    "enabled": (("enabled",), bool),
+                    "points_rate": (("rate", "points_rate"), lambda value: as_decimal(value, "fidelity.rate", "0.0001")),
+                    "signup_bonus": (("bonus", "signup_bonus"), int),
+                    "discount_points": (("discountPoints", "discount_points"), int),
+                    "discount_value": (("discountValue", "discount_value"), lambda value: as_decimal(value, "fidelity.discountValue")),
+                    "expiry_days": (("expiryDays", "expiry_days"), int),
+                    "birthday_bonus": (("birthdayBonus", "birthday_bonus"), bool),
+                    "first_purchase_bonus": (("firstPurchaseBonus", "first_purchase_bonus"), bool),
+                }
+                for field, (aliases, converter) in fidelity_fields.items():
+                    supplied = next((key for key in aliases if key in fidelity), None)
+                    if supplied is None:
+                        continue
+                    if config is None or converter(fidelity[supplied]) != getattr(config, field):
+                        raise SyncError(
+                            "Operadores não podem criar ou alterar a configuração de fidelidade.",
+                            403, "FIDELITY_CONFIG_WRITE_FORBIDDEN"
+                        )
+
+            # Escrita da configuração de fidelidade reservada a administradores.
+            if isinstance(fidelity, dict) and user.role == "admin":
                 config = FidelityConfig.query.filter_by(store_id=store_id).first()
                 if not config:
                     config = FidelityConfig(store_id=store_id)
