@@ -26,7 +26,9 @@ pedidos: ['admin'],
 
 relatorios: ['admin'],
 
-'price-monitor': ['admin']
+'price-monitor': ['admin'],
+
+'price-survey': ['admin'] // ← NOVO
 
 };
 
@@ -54,6 +56,8 @@ fidelidade: () => window.fidelidade,
 pedidos: () => window.pedidos,
 
 'price-monitor': () => window.priceIntelligence,
+
+'price-survey': () => window.priceSurvey, // ← NOVO
 
 login: () => window.auth || null
 
@@ -149,7 +153,9 @@ c:'clientes',
 
 r:'relatorios',
 
-f:'fidelidade'
+f:'fidelidade',
+
+s:'price-survey' // ← NOVO (Ctrl+S abre Coleta de Campo)
 
 };
 
@@ -316,6 +322,8 @@ pedidos:'Pedidos de Compra',
 
 'price-monitor':'Inteligência de Preços',
 
+'price-survey':'Coleta de Preço', // ← NOVO
+
 login:'Login'
 
 };
@@ -444,7 +452,9 @@ fidelidade:'Fidelidade',
 
 pedidos:'Pedidos de Compra',
 
-'price-monitor':'Inteligência de Preços'
+'price-monitor':'Inteligência de Preços',
+
+'price-survey':'Coleta de Preço' // ← NOVO
 
 };
 
