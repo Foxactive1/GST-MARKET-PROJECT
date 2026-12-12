@@ -540,6 +540,15 @@ body {
               </a>
             </li>
 
+            <li>
+              <a class="dropdown-item"
+                 href="#"
+                 data-view="price-survey"
+                 onclick="window.app.switchView('price-survey'); closeMobileMenu(); return false;">
+                <i class="bi bi-geo-alt me-2 text-primary"></i>Coleta de Preços
+              </a>
+            </li>
+
           </ul>
         </li>
         <!-- fim dropdown mobile -->
@@ -613,6 +622,13 @@ body {
     <i class="bi bi-currency-exchange"></i>Inteligência de Preços
   </button>
 
+  <button class="subnav-link"
+          data-view="price-survey"
+          onclick="window.app.switchView('price-survey')"
+          title="Coleta de Preços em Campo">
+    <i class="bi bi-geo-alt"></i>Coleta de Preços
+  </button>
+
 </div>
 <!-- fim subnav desktop -->
 
@@ -645,6 +661,7 @@ body {
   <div id="view-relatorios"   style="display:none"></div>
   <div id="view-fidelidade"   style="display:none"></div>
   <div id="view-price-monitor" style="display:none"></div>
+  <div id="view-price-survey" style="display:none"></div>
 </main>
 
 <!-- ===================================================
@@ -693,6 +710,7 @@ body {
 <script src="./js/modules/relatorios.js" defer></script>
 <script src="./js/modules/fidelidade.js" defer></script>
 <script src="./js/modules/price-intelligence.js" defer></script>
+<script src="./js/modules/price-survey.js" defer></script>
 
 <!-- App core -->
 <script src="./js/modules/pedidos.js" defer></script>
