@@ -21,6 +21,12 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from urllib.parse import urljoin
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 SOURCE_TYPES = {"own_store", "competitor", "supplier", "market_survey"}
 MIN_PRICE, MAX_PRICE = Decimal("0.01"), Decimal("10000.00")
 SIZE_RE = re.compile(r"(?:(\d+)\s*x\s*)?(\d+(?:[.,]\d+)?)\s*(kg|g|ml|l)\b", re.I)
