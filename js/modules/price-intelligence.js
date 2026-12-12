@@ -1037,19 +1037,52 @@ window.priceIntelligence = (function () {
             });
     }
 
-    function analyzeProduct(historyId) {
+    function normalizeProductName(value) {
+        return String(value || '')
+            .normalize('NFD').replace(/[\\u0300-\\u036f]/g, '')
+            .toLocaleLowerCase()
+            .replace(/\\b(kg|g|ml|l|un|und|unidade|pct|pack)\\b/gi, ' ')
+            .replace(/[^a-z0-9]+/g, ' ')
+            .trim()
+            .replace(/\\s+/g, ' ');
+    }
+
+    function rankProductsForHistory(item, products) {
+        const target = normalizeProductName(item.productName);
+        const targetTokens = new Set(target.split(' ').filter(token => token.length > 1));
+        return products.map(product => {
+            const candidate = normalizeProductName(product.nome);
+            const candidateTokens = new Set(candidate.split(' ').filter(token => token.length > 1));
+            const intersection = [...targetTokens].filter(token => candidateTokens.has(token)).length;
+            const union = new Set([...targetTokens, ...candidateTokens]).size || 1;
+            const similarity = intersection / union;
+            const exact = target && candidate === target;
+            const contains = target && (target.includes(candidate) || candidate.includes(target));
+            return { product, score: exact ? 1 : contains ? Math.max(similarity, 0.9) : similarity };
+        }).sort((a, b) => b.score - a.score || Number(a.product.preco || 0) - Number(b.product.preco || 0));
+    }
+
+    async function analyzeProduct(historyId) {
         const history = getHistory();
-        const item    = history.find(h => h.id === historyId);
-        if (!item || !item.productId) {
-            window.utils.showToast('Este registro não está vinculado a um produto', 'warning');
+        const item = history.find(h => String(h.id) === String(historyId));
+        if (!item) {
+            window.utils.showToast('Cotação não encontrada no histórico.', 'warning');
             return;
         }
-        const product = window.state.getProducts().find(p => p.id === item.productId);
-        if (!product) return;
+        let product = (window.state?.getProducts?.() || []).find(p => p.id === item.productId);
+        if (!product) {
+            const linked = await linkHistoryRecord(historyId, { analyzeAfterLink: true });
+            if (!linked) return;
+            const refreshed = getHistory().find(h => String(h.id) === String(historyId));
+            product = (window.state?.getProducts?.() || []).find(p => p.id === refreshed?.productId);
+            if (!product) return;
+            showComparisonGraph(product, { ...item, ...refreshed });
+            return;
+        }
         showComparisonGraph(product, item);
     }
 
-    async function linkHistoryRecord(historyId) {
+    async function linkHistoryRecord(historyId, options = {}) {
         const history = getHistory();
         const item = history.find(entry => String(entry.id) === String(historyId));
         if (!item) {
@@ -1066,17 +1099,29 @@ window.priceIntelligence = (function () {
             return;
         }
 
-        const options = products.map(product =>
-            `<option value="${escapeHtml(product.id)}">${escapeHtml(product.nome)} (R$ ${window.utils.formatCurrency(product.preco)})</option>`
+        const ranked = rankProductsForHistory(item, products);
+        const best = ranked[0];
+        const optionsHtml = ranked.map(({ product, score }) =>
+            `<option value="${escapeHtml(product.id)}" ${score >= 0.99 ? 'selected' : ''}>${score >= 0.99 ? '✓ Correspondência exata' : score >= 0.65 ? 'Possível correspondência' : 'Revisar'} — ${escapeHtml(product.nome)} · Cadastro R$ ${window.utils.formatCurrency(product.preco)}</option>`
         ).join('');
+        const bestPrice = best ? Number(best.product.preco) || 0 : 0;
+        const observedPrice = Number(item.price) || 0;
+        const saving = bestPrice > 0 ? bestPrice - observedPrice : 0;
         const result = await Swal.fire({
-            title: 'Vincular cotação existente',
+            title: 'Associar cotação ao produto',
+            width: 650,
             html: `<div class="text-start">
-                <p><strong>Cotação:</strong> ${escapeHtml(item.productName)}</p>
-                <p><strong>Preço observado:</strong> R$ ${window.utils.formatCurrency(item.price)}</p>
-                <label class="form-label" for="history-link-product-select">Produto cadastrado</label>
+                <p><strong>Produto pesquisado:</strong> ${escapeHtml(item.productName)}</p>
+                <p><strong>Preço encontrado:</strong> <span class="text-success fw-bold">R$ ${window.utils.formatCurrency(observedPrice)}</span></p>
+                ${best ? `<div class="alert alert-info py-2">
+                    <strong>Melhor correspondência sugerida:</strong> ${escapeHtml(best.product.nome)}
+                    <div class="small">Preço atual no seu cadastro: R$ ${window.utils.formatCurrency(bestPrice)}</div>
+                    ${saving > 0 ? `<div class="text-success small fw-semibold">Diferença: R$ ${window.utils.formatCurrency(saving)} abaixo do seu preço cadastrado.</div>` : ''}
+                    <div class="small text-muted">Sugestão automática; confirme se marca, tamanho e unidade são equivalentes.</div>
+                </div>` : ''}
+                <label class="form-label" for="history-link-product-select">Confirme o produto correspondente</label>
                 <select id="history-link-product-select" class="form-select">
-                    <option value="">Selecione um produto...</option>${options}
+                    <option value="">Selecione um produto...</option>${optionsHtml}
                 </select>
             </div>`,
             showCancelButton: true,
@@ -1091,7 +1136,7 @@ window.priceIntelligence = (function () {
                 return selected;
             }
         });
-        if (!result.isConfirmed) return;
+        if (!result.isConfirmed) return false;
 
         try {
             const response = await window.gstApi.request(
@@ -1106,9 +1151,11 @@ window.priceIntelligence = (function () {
             window.state?.setPriceHistory?.(nextHistory);
             await loadHistory();
             window.utils.showToast('Cotação vinculada ao produto com sucesso!', 'success');
+            return true;
         } catch (error) {
             console.error('[priceIntelligence] Falha ao vincular cotação:', error);
             window.utils.showToast(error.message || 'Não foi possível vincular a cotação.', 'danger');
+            return false;
         }
     }
 
