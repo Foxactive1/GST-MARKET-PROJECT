@@ -331,7 +331,7 @@ def main(argv=None):
         parser.error("--source e --city são obrigatórios na extração.")
     if not 0 <= args.min_conf <= 1:
         parser.error("--min-conf deve estar entre 0 e 1.")
-    tile_match = re.fullmatch(r"(\\d+)x(\\d+)", args.tiles)
+    tile_match = re.fullmatch(r"(\d+)x(\d+)", args.tiles)
     if not tile_match:
         parser.error("--tiles deve usar LINHASxCOLUNAS.")
     rows, columns = map(int, tile_match.groups())
