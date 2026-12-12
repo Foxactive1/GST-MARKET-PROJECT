@@ -331,7 +331,9 @@ window.priceIntelligence = (function () {
 
             const productLink = item.productId
                 ? `<span class="badge bg-success" title="Vinculado a produto do sistema">${safeName}</span>`
-                : `<span class="text-muted">Não vinculado</span>`;
+                : `<button class="btn btn-sm btn-outline-warning btn-link-history-product" data-id="${safeId}">
+                       <i class="bi bi-link-45deg"></i> Vincular produto
+                   </button>`;
 
             // [FIX 2] onclick com string removido — usa data-id + event delegation
             // (evita quebra quando item.id contém aspas mesmo após escapeHtml)
@@ -361,6 +363,11 @@ window.priceIntelligence = (function () {
         const historyBody = document.getElementById('history-body');
         if (!historyBody || historyBody._delegationAttached) return;
         historyBody.addEventListener('click', (e) => {
+            const linkBtn = e.target.closest('.btn-link-history-product');
+            if (linkBtn) {
+                linkHistoryRecord(linkBtn.dataset.id);
+                return;
+            }
             const btn = e.target.closest('.btn-analyze-history');
             if (btn) analyzeProduct(btn.dataset.id);
         });
@@ -1040,6 +1047,69 @@ window.priceIntelligence = (function () {
         const product = window.state.getProducts().find(p => p.id === item.productId);
         if (!product) return;
         showComparisonGraph(product, item);
+    }
+
+    async function linkHistoryRecord(historyId) {
+        const history = getHistory();
+        const item = history.find(entry => String(entry.id) === String(historyId));
+        if (!item) {
+            window.utils.showToast('Cotação não encontrada no histórico.', 'warning');
+            return;
+        }
+        const products = window.state?.getProducts?.() || [];
+        if (!products.length) {
+            window.utils.showToast('Cadastre ou sincronize os produtos antes de vincular.', 'warning');
+            return;
+        }
+        if (!window.gstApi?.isConfigured()) {
+            window.utils.showToast('Conecte ao servidor para salvar o vínculo com segurança.', 'warning');
+            return;
+        }
+
+        const options = products.map(product =>
+            `<option value="${escapeHtml(product.id)}">${escapeHtml(product.nome)} (R$ ${window.utils.formatCurrency(product.preco)})</option>`
+        ).join('');
+        const result = await Swal.fire({
+            title: 'Vincular cotação existente',
+            html: `<div class="text-start">
+                <p><strong>Cotação:</strong> ${escapeHtml(item.productName)}</p>
+                <p><strong>Preço observado:</strong> R$ ${window.utils.formatCurrency(item.price)}</p>
+                <label class="form-label" for="history-link-product-select">Produto cadastrado</label>
+                <select id="history-link-product-select" class="form-select">
+                    <option value="">Selecione um produto...</option>${options}
+                </select>
+            </div>`,
+            showCancelButton: true,
+            confirmButtonText: 'Salvar vínculo',
+            cancelButtonText: 'Cancelar',
+            preConfirm: () => {
+                const selected = document.getElementById('history-link-product-select')?.value;
+                if (!selected) {
+                    Swal.showValidationMessage('Selecione um produto.');
+                    return false;
+                }
+                return selected;
+            }
+        });
+        if (!result.isConfirmed) return;
+
+        try {
+            const response = await window.gstApi.request(
+                '/prices/history/' + encodeURIComponent(historyId),
+                { method: 'PUT', body: JSON.stringify({ productId: result.value }) }
+            );
+            const updated = response.item;
+            const nextHistory = history.map(entry =>
+                String(entry.id) === String(historyId) ? { ...entry, ...updated } : entry
+            );
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(nextHistory));
+            window.state?.setPriceHistory?.(nextHistory);
+            await loadHistory();
+            window.utils.showToast('Cotação vinculada ao produto com sucesso!', 'success');
+        } catch (error) {
+            console.error('[priceIntelligence] Falha ao vincular cotação:', error);
+            window.utils.showToast(error.message || 'Não foi possível vincular a cotação.', 'danger');
+        }
     }
 
     // Inicialização do módulo
