@@ -1,0 +1,4 @@
+requests>=2.32,<3
+Pillow>=10.4,<13
+python-dotenv>=1.0,<2
+PyMuPDF>=1.24,<2
