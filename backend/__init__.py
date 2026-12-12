@@ -796,7 +796,7 @@ def create_app(test_config=None):
             "price": float(item.price),
             "store": item.source or "—",
             "date": item.observed_at.isoformat(),
-            "productId": raw.get("productId"),
+            "productId": item.product_id,
             "source": item.source,
             "observedCity": getattr(item, "observed_city", None),
             "sourceType": getattr(item, "source_type", None),
@@ -916,7 +916,7 @@ def create_app(test_config=None):
 
         return jsonify(created=created, received=len(items)), 201
 
-    @app.get("/api/prices/history/<string:history_id>")
+    @app.route("/api/prices/history/<string:history_id>", methods=["GET", "PUT"])
     @jwt_required()
     def price_history_detail(history_id):
         user = authenticated_user()
@@ -927,6 +927,28 @@ def create_app(test_config=None):
         item = PriceHistory.query.filter_by(id=history_id, store_id=user.store_id).first()
         if not item:
             return jsonify(error="Cotação não encontrada."), 404
+        if request.method == "PUT":
+            body = request.get_json(silent=True)
+            if not isinstance(body, dict):
+                return jsonify(error="Envie um objeto JSON com productId."), 400
+            product_id = str(body.get("productId") or "").strip()
+            if not product_id:
+                return jsonify(error="Selecione um produto válido."), 400
+            product = Product.query.filter_by(id=product_id, store_id=user.store_id).first()
+            if not product:
+                return jsonify(error="Produto não encontrado nesta loja."), 404
+            raw = dict(item.raw_data or {})
+            raw["productId"] = product.id
+            raw["linkedProductName"] = product.nome
+            item.product_id = product.id
+            item.raw_data = raw
+            try:
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+                app.logger.exception("Price history product link failed")
+                return jsonify(error="Não foi possível vincular a cotação ao produto."), 500
+            return jsonify(item=serialize_price_history(item)), 200
         return jsonify(item=serialize_price_history(item)), 200
 
     @app.delete("/api/prices/history/<string:history_id>")
