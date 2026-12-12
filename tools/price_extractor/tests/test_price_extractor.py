@@ -6,7 +6,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from price_extractor import (build_entries, dedupe, normalize_item, pack_size,
-                             parse_price, stable_id, unit_price, valid_ean)
+                             parse_price, stable_id, unit_price, valid_ean,
+                             validate_upload_entries)
 
 
 class PriceExtractorTests(unittest.TestCase):
@@ -36,6 +37,16 @@ class PriceExtractorTests(unittest.TestCase):
     def test_dedupe_uses_name_price_and_ean(self):
         item = normalize_item({"nome": "Arroz 5kg", "preco": "29,90"})
         self.assertEqual(len(dedupe([item, dict(item)])), 1)
+
+    def test_upload_validation_requires_store_city_and_valid_source_type(self):
+        item = normalize_item({"nome": "Arroz 5kg", "preco": "29,90", "confianca": 0.99})
+        observed = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+        entry = build_entries([item], "Mercado Exemplo", "Franca", "competitor", observed)[0]
+        self.assertEqual(validate_upload_entries([entry]), [entry])
+        invalid = dict(entry)
+        invalid["observedCity"] = ""
+        with self.assertRaisesRegex(ValueError, "sem cidade"):
+            validate_upload_entries([invalid])
 
     def test_payload_matches_existing_price_history_contract(self):
         item = normalize_item({"nome": "Arroz 5kg", "preco": "29,90", "confianca": 0.99})
