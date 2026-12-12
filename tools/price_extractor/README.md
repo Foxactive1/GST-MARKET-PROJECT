@@ -60,8 +60,7 @@ python tools/price_extractor/price_extractor.py etiqueta.jpg \
 Depois de revisar e corrigir manualmente o JSON gerado, envie somente o arquivo aprovado:
 
 ```bash
-python tools/price_extractor/price_extractor.py encarte.pdf \
-  --source "Mercado Exemplo" --city Franca --source-type competitor
+python tools/price_extractor/price_extractor.py --upload-json price_extraction_YYYYMMDD_HHMMSS.json
 ```
 
 Por padrão, confiança abaixo de 0.75 vai para `manual_review` e não entra em `to_send`. A extração nunca envia dados automaticamente. A única operação de gravação é `--upload-json`, que exige um arquivo previamente gerado e revisado por uma pessoa. O `--dry-run` é mantido por compatibilidade e também não chama o endpoint GST.
