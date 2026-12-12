@@ -19,7 +19,6 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
-from urllib.parse import urljoin
 
 try:
     from dotenv import load_dotenv
@@ -129,9 +128,9 @@ def dedupe(items):
             result.append(item)
     return result
 
-def stable_id(source, city, item, observed_at):
+def stable_id(source, city, item, observed_at, source_type="competitor"):
     day = observed_at.date().isoformat()
-    identity = "|".join((source.casefold(), (city or "").casefold(),
+    identity = "|".join((source_type, source.casefold(), (city or "").casefold(),
                          item["nome"].casefold(), str(item["preco"]), day))
     return "vision_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:40]
 
@@ -142,7 +141,7 @@ def build_entries(items, source, city, source_type, observed_at=None, model="unk
     entries = []
     for item in items:
         entries.append({
-            "id": stable_id(source, city, item, observed_at),
+            "id": stable_id(source, city, item, observed_at, source_type),
             "productName": item["nome"],
             "price": float(item["preco"]),
             "source": source[:160],
@@ -280,23 +279,59 @@ def post_entries(base, headers, entries):
         created += int(payload.get("created", 0))
     return created
 
+def validate_upload_entries(entries):
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("O arquivo não contém cotações em to_send.")
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Registro {index} não é um objeto.")
+        if not str(entry.get("productName") or "").strip():
+            raise ValueError(f"Registro {index} sem productName.")
+        price = parse_price(entry.get("price"))
+        if price is None or not (MIN_PRICE <= price <= MAX_PRICE):
+            raise ValueError(f"Registro {index} com preço inválido.")
+        if entry.get("sourceType") not in SOURCE_TYPES:
+            raise ValueError(f"Registro {index} com sourceType inválido.")
+        if not str(entry.get("source") or "").strip():
+            raise ValueError(f"Registro {index} sem origem.")
+        if not str(entry.get("observedCity") or "").strip():
+            raise ValueError(f"Registro {index} sem cidade.")
+        if not str(entry.get("id") or "").strip():
+            raise ValueError(f"Registro {index} sem ID idempotente.")
+    return entries
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Extrai preços de encartes e etiquetas com IA de visão.")
-    parser.add_argument("files", nargs="+", help="Arquivos JPG, PNG ou PDF.")
-    parser.add_argument("--source", required=True, help="Nome do concorrente/loja observado.")
-    parser.add_argument("--city", required=True, help="Cidade onde o preço foi observado.")
+    parser.add_argument("files", nargs="*", help="Arquivos JPG, PNG ou PDF.")
+    parser.add_argument("--source", help="Nome do concorrente/loja observado.")
+    parser.add_argument("--city", help="Cidade onde o preço foi observado.")
     parser.add_argument("--source-type", default="competitor", choices=sorted(SOURCE_TYPES))
     parser.add_argument("--tiles", default="1x1", help="Divisão LINHASxCOLUNAS, máximo 16 trechos.")
     parser.add_argument("--min-conf", type=float, default=0.75)
-    parser.add_argument("--dry-run", action="store_true", help="Gera JSON sem chamar a API GST.")
     parser.add_argument("--out", help="Arquivo JSON de saída.")
+    parser.add_argument("--upload-json", help="Envia um JSON previamente extraído e revisado manualmente.")
+    parser.add_argument("--dry-run", action="store_true", help="Compatibilidade: extração sem upload (padrão).")
     args = parser.parse_args(argv)
 
-    if args.source_type not in SOURCE_TYPES:
-        parser.error("source-type inválido.")
+    # Upload is deliberately a separate operation so a person can inspect and
+    # correct the generated JSON before anything reaches price_history.
+    if args.upload_json:
+        with open(args.upload_json, encoding="utf-8") as file:
+            payload = json.load(file)
+        entries = validate_upload_entries(payload.get("to_send") if isinstance(payload, dict) else None)
+        base = api_base()
+        headers = login(base, os.getenv("GST_USER", ""), os.getenv("GST_PASS", ""))
+        created = post_entries(base, headers, entries)
+        print(f"GST Market recebeu {created} novas cotações de {len(entries)} registros revisados.")
+        return 0
+
+    if not args.files:
+        parser.error("Informe arquivos para extração ou use --upload-json.")
+    if not args.source or not args.city:
+        parser.error("--source e --city são obrigatórios na extração.")
     if not 0 <= args.min_conf <= 1:
         parser.error("--min-conf deve estar entre 0 e 1.")
-    tile_match = re.fullmatch(r"(\d+)x(\d+)", args.tiles)
+    tile_match = re.fullmatch(r"(\\d+)x(\\d+)", args.tiles)
     if not tile_match:
         parser.error("--tiles deve usar LINHASxCOLUNAS.")
     rows, columns = map(int, tile_match.groups())
@@ -331,15 +366,9 @@ def main(argv=None):
             "observed_at": observed_at.isoformat(), "to_send": entries,
             "manual_review": [{**item, "preco": float(item["preco"])} for item in review],
         }, file, ensure_ascii=False, indent=2)
-    print(f"{len(unique_items)} itens únicos; {len(accepted)} aceitos; {len(review)} para revisão.")
+    print(f"{len(unique_items)} itens únicos; {len(accepted)} candidatos; {len(review)} para revisão.")
     print(f"Arquivo salvo: {output}")
-
-    if args.dry_run or not entries:
-        return 0
-    base = api_base()
-    headers = login(base, os.getenv("GST_USER", ""), os.getenv("GST_PASS", ""))
-    created = post_entries(base, headers, entries)
-    print(f"GST Market recebeu {created} novas cotações de {len(entries)} registros.")
+    print("Nenhum dado foi enviado ao GST. Revise o JSON e use --upload-json após aprovação.")
     return 0
 
 if __name__ == "__main__":
