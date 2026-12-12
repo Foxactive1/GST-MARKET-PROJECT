@@ -28,7 +28,7 @@ relatorios: ['admin'],
 
 'price-monitor': ['admin'],
 
-'price-survey': ['admin'] // ← NOVO
+'price-survey': ['admin']
 
 };
 
@@ -57,7 +57,7 @@ pedidos: () => window.pedidos,
 
 'price-monitor': () => window.priceIntelligence,
 
-'price-survey': () => window.priceSurvey, // ← NOVO
+'price-survey': () => window.priceSurvey,
 
 login: () => window.auth || null
 
@@ -344,7 +344,7 @@ pedidos:'Pedidos de Compra',
 
 'price-monitor':'Inteligência de Preços',
 
-'price-survey':'Coleta de Preço', // ← NOVO
+'price-survey':'Coleta de Preços',
 
 login:'Login'
 
@@ -476,7 +476,7 @@ pedidos:'Pedidos de Compra',
 
 'price-monitor':'Inteligência de Preços',
 
-'price-survey':'Coleta de Preço' // ← NOVO
+'price-survey':'Coleta de Preços'
 
 };
 

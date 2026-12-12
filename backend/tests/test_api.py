@@ -279,7 +279,7 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(result["suggested_price"], 125.0)
         self.assertEqual(result["effective_margin"], 0.2)
 
-    def test_price_suggestion_undercuts_market_without_breaching_margin_floor(self):
+    def test_price_suggestion_undercuts_competitor_without_breaking_margin_floor(self):
         token = self._token()
         response = self.client.post(
             "/api/prices/suggestion",

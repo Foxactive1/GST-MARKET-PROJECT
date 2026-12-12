@@ -10,7 +10,7 @@
  * - Stale While Revalidate:  Páginas HTML
  */
 
-const CACHE_VERSION = 'v1.0.5';
+const CACHE_VERSION = 'v1.0.6';
 
 // Caches separados por tipo — facilita invalidação seletiva
 const CACHE_STATIC  = `gst-static-${CACHE_VERSION}`;
@@ -62,6 +62,7 @@ const STATIC_ASSETS = [
   `${BASE}js/modules/pedidos.js`,
   `${BASE}js/modules/price-intelligence.js`,
   `${BASE}js/modules/price-monitor.js`,
+  `${BASE}js/modules/price-survey.js`,
   `${BASE}icons/gst-market.svg`,
 ];
 
