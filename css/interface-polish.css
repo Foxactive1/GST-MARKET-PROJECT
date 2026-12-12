@@ -311,3 +311,89 @@ footer small { color: var(--gst-muted) !important; }
   html { scroll-behavior: auto; }
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; }
 }
+
+/* =====================================================
+   PRICE SURVEY — coleta de preço em campo
+   ===================================================== */
+.price-survey-tabs {
+  display: flex;
+  gap: .25rem;
+  border-bottom: 2px solid #e8edf3;
+  margin-bottom: 1.25rem;
+}
+.price-survey-tabs button {
+  padding: .65rem 1.1rem;
+  font-size: .9rem;
+  font-weight: 600;
+  color: #64748b;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -2px;
+  cursor: pointer;
+  transition: color .15s, border-color .15s;
+}
+.price-survey-tabs button:hover { color: #0d6efd; }
+.price-survey-tabs button.active {
+  color: #0d6efd;
+  border-bottom-color: #0d6efd;
+}
+
+.chip-region {
+  padding: .45rem 1rem;
+  font-size: .85rem;
+  border: 1.5px solid #dee2e6;
+  border-radius: 999px;
+  background: white;
+  color: #212529;
+  cursor: pointer;
+  transition: all .15s;
+}
+.chip-region.active {
+  background: #0d6efd;
+  color: white;
+  border-color: #0d6efd;
+}
+
+.region-stats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: .6rem;
+}
+.region-stat {
+  text-align: center;
+  padding: .65rem .4rem;
+  background: #f8fafc;
+  border-radius: 8px;
+}
+.region-stat-label {
+  font-size: .68rem;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: #94a3b8;
+  font-weight: 600;
+  margin-bottom: .2rem;
+}
+.region-stat-value {
+  font-size: 1.05rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #0f172a;
+}
+.region-stat-value.avg { color: #0d6efd; }
+
+/* Tema escuro */
+[data-theme="dark"] .price-survey-tabs { border-bottom-color: rgba(255,255,255,.08); }
+[data-theme="dark"] .price-survey-tabs button { color: #94a3b8; }
+[data-theme="dark"] .price-survey-tabs button.active { color: #60a5fa; border-bottom-color: #60a5fa; }
+
+[data-theme="dark"] .chip-region {
+  background: #16162a; color: #c4c9d4; border-color: rgba(255,255,255,.12);
+}
+[data-theme="dark"] .chip-region.active {
+  background: #2563eb; border-color: #2563eb; color: white;
+}
+
+[data-theme="dark"] .region-stat { background: #16162a; }
+[data-theme="dark"] .region-stat-value { color: #f1f5f9; }
+[data-theme="dark"] .region-stat-value.avg { color: #60a5fa; }

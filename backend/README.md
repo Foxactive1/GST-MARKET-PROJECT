@@ -48,6 +48,71 @@ O health check em `/api/health` confirma que a API consegue consultar o Neon. O 
 - `DELETE /api/prices/history` — limpa o histórico da loja autenticada.
 - `POST /api/prices/suggestion` — calcula preço sugerido com margem bruta-alvo e preços concorrentes.
 
+### Inteligência de Preços
+
+Os endpoints de histórico e sugestão exigem JWT válido e perfil `admin`. Todas as consultas, gravações e exclusões são limitadas à loja vinculada ao usuário autenticado; uma cotação de outra loja não pode ser consultada nem removida.
+
+#### Histórico de cotações
+
+- `GET /api/prices/history?limit=200`: lista até 200 registros (o limite aceito é de 1 a 200). Pode receber `product_id` para filtrar pelo identificador do produto.
+- `POST /api/prices/history`: aceita uma cotação ou um lote com até 200 itens em `{ "items": [...] }`. Cada item pode conter `id`, `productName`, `price`, `store`, `date` e `productId`.
+- IDs já existentes na mesma loja são ignorados, tornando a sincronização idempotente.
+- `GET /api/prices/history/{id}` consulta uma cotação da própria loja.
+- `DELETE /api/prices/history/{id}` remove uma cotação da própria loja.
+- `DELETE /api/prices/history` remove o histórico da loja autenticada. Use com cautela: a operação é abrangente e não afeta outras lojas.
+
+Exemplo de gravação:
+
+```json
+{
+  "items": [
+    {
+      "id": "quote-2026-001",
+      "productName": "Arroz tipo 1 - 5 kg",
+      "price": 24.90,
+      "store": "Mercado Livre",
+      "date": "2026-12-10T10:00:00Z",
+      "productId": "product-123"
+    }
+  ]
+}
+```
+
+A FK `product_id` só é associada quando o produto existe na tabela relacional `products` e pertence à mesma loja. O identificador legado continua preservado em `raw_data`, evitando falhas de FK para produtos que existam apenas no snapshot da PWA.
+
+#### Cálculo do preço sugerido
+
+`POST /api/prices/suggestion` recebe `cost`, `target_margin`, `competitor_prices` e, opcionalmente, `current_price`. A margem é expressa como fração: `0.20` representa 20%.
+
+O piso que preserva a margem bruta-alvo é:
+
+```text
+preco_minimo = custo / (1 - margem_alvo)
+```
+
+Quando existem preços concorrentes válidos, o sistema calcula uma referência competitiva de R$ 0,05 abaixo do menor preço e escolhe o maior valor entre essa referência e o piso de margem:
+
+```text
+preco_sugerido = max(preco_minimo, menor_preco_concorrente - 0.05)
+```
+
+Assim, com custo de R$ 100,00, margem-alvo de 20% e menor preço concorrente de R$ 130,00, o piso é R$ 125,00 e a sugestão é R$ 129,95. Se não houver preços concorrentes, a sugestão será o piso de margem (ou o preço atual, quando custo e piso forem zero).
+
+Exemplo de requisição:
+
+```json
+{
+  "cost": 100.00,
+  "target_margin": 0.20,
+  "competitor_prices": [130.00, 132.00],
+  "current_price": 139.90
+}
+```
+
+A resposta inclui `suggested_price`, `minimum_price`, `market_lowest`, `target_margin`, `effective_margin` e `comparable_count`. O endpoint aceita até 100 preços concorrentes; valores não positivos, não numéricos ou margens fora do intervalo de 0 (inclusive) a 1 (exclusive) são rejeitados com HTTP 400.
+
+> A sugestão é uma referência matemática baseada nos dados enviados. Ela não substitui a revisão comercial de impostos, taxas, frete, perdas, promoções ou políticas de preço da loja.
+
 O primeiro `PUT` usa versão `0`. Atualizações de versões antigas recebem HTTP 409; a PWA preserva a cópia local e mostra uma mensagem para recarregar e resolver a divergência.
 
 ## Como os dados são armazenados

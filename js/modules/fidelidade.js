@@ -27,7 +27,7 @@ window.fidelidade = (function() {
     // ========================================
     function render() {
         if (!checkDependencies()) {
-            document.getElementById('mainContent').innerHTML = `
+            document.getElementById('view-fidelidade').innerHTML = `
                 <div class="alert alert-danger">
                     <i class="bi bi-exclamation-triangle"></i>
                     Erro ao carregar módulo de fidelidade. Dependências não encontradas.
@@ -39,7 +39,7 @@ window.fidelidade = (function() {
         const state = window.state.get() || {};
         const fidelity = state.fidelity || {};
 
-        const container = document.getElementById('mainContent');
+        const container = document.getElementById('view-fidelidade');
         if (!container) return;
 
         container.innerHTML = `

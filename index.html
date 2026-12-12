@@ -551,6 +551,14 @@ body {
 
           </ul>
         </li>
+        <li>
+  <a class="dropdown-item"
+     href="#"
+     data-view="price-survey"
+     onclick="window.app.switchView('price-survey'); closeMobileMenu(); return false;">
+    <i class="bi bi-geo-alt me-2 text-primary"></i>Coleta de Campo
+  </a>
+</li>
         <!-- fim dropdown mobile -->
 
         <!-- Tema -->
@@ -621,6 +629,12 @@ body {
           title="Inteligência de Preços">
     <i class="bi bi-currency-exchange"></i>Inteligência de Preços
   </button>
+  <button class="subnav-link"
+        data-view="price-survey"
+        onclick="window.app.switchView('price-survey')"
+        title="Coleta de Preço em Campo">
+  <i class="bi bi-geo-alt"></i>Coleta de Campo
+</button>
 
   <button class="subnav-link"
           data-view="price-survey"
@@ -660,6 +674,7 @@ body {
   <div id="view-fornecedores" style="display:none"></div>
   <div id="view-relatorios"   style="display:none"></div>
   <div id="view-fidelidade"   style="display:none"></div>
+  <div id="view-pedidos"      style="display:none"></div>
   <div id="view-price-monitor" style="display:none"></div>
   <div id="view-price-survey" style="display:none"></div>
 </main>
@@ -688,7 +703,8 @@ body {
 <script src="./js/utils.js" defer></script>
 <script src="js/utils-mask-patch.js"></script>
 <script src="./js/components/pagination.js" defer ></script>
-<script src="./js/state.js"defer></script>
+<script src="./js/idb-store.js" defer></script>
+<script src="./js/state.js" defer></script>
 <script src="./js/theme.js" defer></script>
 
 <!-- API — endereço público do backend e cliente de sincronização -->

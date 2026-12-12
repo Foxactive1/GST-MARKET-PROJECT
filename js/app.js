@@ -103,32 +103,30 @@ BOOT DO SISTEMA
 
 async function bootApplication(){
 
-if (window.auth?.isAuthenticated() && window.auth.restoreSession) {
-  const restored = await window.auth.restoreSession();
-  if (!restored) {
+  if (window.auth?.isAuthenticated() && window.auth.restoreSession) {
+    const restored = await window.auth.restoreSession();
+    if (!restored) { switchView('login'); return; }
+  }
+
+  if(!window.auth || !window.auth.isAuthenticated()){
     switchView('login');
     return;
   }
+
+  // ===== NOVO =====
+  if (window.gstApi?.isConfigured?.()) {
+    try {
+      await window.gstApi.restoreState();
+    } catch (err) {
+      console.warn('[boot] restoreState falhou:', err.message);
+    }
+  }
+  // ================
+
+  const user = window.auth.getUser();
+  const defaultView = user.role === 'admin' ? 'dashboard' : 'pdv';
+  switchView(defaultView);
 }
-
-if(!window.auth || !window.auth.isAuthenticated()){
-
-switchView('login');
-
-return;
-
-}
-
-const user = window.auth.getUser();
-
-const defaultView = user.role === 'admin'
-? 'dashboard'
-: 'pdv';
-
-switchView(defaultView);
-
-}
-
 
 
 /*
@@ -153,7 +151,9 @@ c:'clientes',
 
 r:'relatorios',
 
-f:'fidelidade'
+f:'fidelidade',
+
+s:'price-survey' // ← NOVO (Ctrl+S abre Coleta de Campo)
 
 };
 
@@ -222,6 +222,21 @@ view = user.role === 'admin'
 
 currentView = view;
 
+// Alterna containers sem substituir #mainContent: os módulos permanecem montados.
+const activeContainerId = view === 'login' ? 'view-login' : `view-${view}`;
+if (view !== 'login' && !document.getElementById(activeContainerId)) {
+  const main = document.getElementById('mainContent');
+  if (main) {
+    const container = document.createElement('div');
+    container.id = activeContainerId;
+    container.style.display = 'none';
+    main.appendChild(container);
+  }
+}
+document.querySelectorAll('#mainContent > [id^="view-"]').forEach(container => {
+  container.style.display = container.id === activeContainerId ? '' : 'none';
+});
+
 // Oculta subnav e breadcrumb na view de login
 const subnav = document.getElementById('subnavDesktop');
 const breadcrumb = document.getElementById('breadcrumb');
@@ -272,7 +287,16 @@ ERRO DE MÓDULO
 
 function renderModuleError(view){
 
-document.getElementById('mainContent').innerHTML = `
+const main = document.getElementById('mainContent');
+if (!main) return;
+const targetId = `view-${view}`;
+let target = document.getElementById(targetId);
+if (!target) {
+  target = document.createElement('div');
+  target.id = targetId;
+  main.appendChild(target);
+}
+target.innerHTML = `
 
 <div class="container mt-4">
 

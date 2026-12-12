@@ -118,6 +118,85 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(result["results"][0]["seller"]["nickname"], "Vendedor 42")
         self.assertIn("sites/MLB/search", mocked.call_args.args[0].full_url)
 
+    def test_price_search_preserves_upstream_403_diagnostics_without_exposing_token(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        token = self._token()
+        upstream_body = json.dumps({
+            "message": "At least one policy returned UNAUTHORIZED.",
+            "blocked_by": "PolicyAgent",
+            "status": 403,
+            "code": "PA_UNAUTHORIZED_RESULT_FROM_POLICIES",
+        }).encode("utf-8")
+        upstream_error = HTTPError(
+            "https://api.mercadolibre.com/sites/MLB/search", 403, "Forbidden",
+            {"x-request-id": "request-123"}, BytesIO(upstream_body),
+        )
+        with patch.dict(os.environ, {"MERCADOLIBRE_ACCESS_TOKEN": "secret-token"}):
+            with patch("backend.urlopen", side_effect=upstream_error):
+                response = self.client.get(
+                    "/api/price-search?q=arroz",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+
+        # O endpoint degrada falhas upstream para HTTP 200 + warning acionável.
+        self.assertEqual(response.status_code, 200)
+        result = response.get_json()
+        self.assertEqual(result["provider_status"], 403)
+        self.assertEqual(result["code"], "PA_UNAUTHORIZED_RESULT_FROM_POLICIES")
+        self.assertEqual(result["blocked_by"], "PolicyAgent")
+        self.assertEqual(result["request_id"], "request-123")
+        self.assertNotIn("secret-token", response.get_data(as_text=True))
+        self.assertIn("política de autorização", result["warning"])
+
+    def test_mercadolivre_diagnostics_are_admin_only_and_sanitize_user_profile(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        token = self._token()
+        headers = {"Authorization": f"Bearer {token}"}
+        denied = self.client.get(
+            "/api/admin/integrations/mercadolivre/diagnostics"
+        )
+        self.assertEqual(denied.status_code, 401)
+
+        auth_response = MagicMock()
+        auth_response.__enter__.return_value.status = 200
+        auth_response.__enter__.return_value.headers = {"x-request-id": "auth-456"}
+        auth_response.__enter__.return_value.read.return_value = json.dumps({
+            "id": 123, "nickname": "private-user-profile"
+        }).encode("utf-8")
+        search_error = HTTPError(
+            "https://api.mercadolibre.com/sites/MLB/search", 403, "Forbidden",
+            {"x-request-id": "search-789"},
+            BytesIO(json.dumps({
+                "message": "At least one policy returned UNAUTHORIZED.",
+                "blocked_by": "PolicyAgent",
+                "status": 403,
+                "code": "PA_UNAUTHORIZED_RESULT_FROM_POLICIES",
+            }).encode("utf-8")),
+        )
+        with patch.dict(os.environ, {"MERCADOLIBRE_ACCESS_TOKEN": "secret-token"}):
+            with patch("backend.urlopen", side_effect=[auth_response, search_error]):
+                response = self.client.get(
+                    "/api/admin/integrations/mercadolivre/diagnostics",
+                    headers=headers,
+                )
+
+        self.assertEqual(response.status_code, 200)
+        result = response.get_json()
+        self.assertTrue(result["token_configured"])
+        self.assertTrue(result["checks"]["authentication"]["ok"])
+        self.assertEqual(result["checks"]["authentication"]["status"], 200)
+        self.assertEqual(result["checks"]["search"]["status"], 403)
+        self.assertEqual(
+            result["checks"]["search"]["code"],
+            "PA_UNAUTHORIZED_RESULT_FROM_POLICIES",
+        )
+        self.assertNotIn("private-user-profile", response.get_data(as_text=True))
+        self.assertNotIn("secret-token", response.get_data(as_text=True))
+
     def test_price_history_is_persisted_and_idempotent(self):
         self.assertEqual(self.client.get("/api/prices/history").status_code, 401)
         token = self._token()
@@ -280,6 +359,240 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(stale.get_json()["code"], "VERSION_CONFLICT")
         self.assertEqual(stale.get_json()["state"]["clients"][0]["nome"], "Ana")
 
+
+    def test_relational_snapshot_sync_persists_entities_and_is_idempotent(self):
+        token = self._token()
+        headers = {"Authorization": f"Bearer {token}"}
+        snapshot = {
+            "suppliers": [{"id": "supplier-001", "nome": "Fornecedor Central",
+                           "cnpj": "12345678000199", "fone": "16999990000"}],
+            "clients": [{"id": "client-001", "nome": "Ana Teste",
+                         "cpf": "12345678901", "fone": "16988887777",
+                         "fid": "FID-ANA01", "points": 12, "totalPurchases": 75.50}],
+            "products": [{"id": "product-001", "nome": "Arroz 5kg",
+                          "code": "789000000001", "preco": 25.90, "cost": 18.00,
+                          "qtd": 10, "min_stock": 2, "supplierId": "supplier-001"}],
+            "sales": [{"id": "sale-001", "clientId": "client-001",
+                       "date": "2026-12-11T12:00:00Z", "subtotal": 25.90,
+                       "total": 25.90, "payment": "dinheiro",
+                       "items": [{"productId": "product-001", "nome": "Arroz 5kg",
+                                  "qty": 1, "preco": 25.90, "subtotal": 25.90}]}],
+        }
+
+        first = self.client.put("/api/sync/snapshot", headers=headers,
+                                json={"state": snapshot, "version": 0})
+        self.assertEqual(first.status_code, 200, first.get_json())
+        self.assertEqual(first.get_json()["version"], 1)
+        self.assertEqual(first.get_json()["relational"]["products"], 1)
+
+        second = self.client.put("/api/sync/snapshot", headers=headers,
+                                 json={"state": snapshot, "version": 1})
+        self.assertEqual(second.status_code, 200, second.get_json())
+        self.assertEqual(second.get_json()["version"], 2)
+
+        from backend.models import Client, Inventory, Product, Sale, SaleItem, Supplier, StoreState
+        with self.app.app_context():
+            self.assertEqual(Supplier.query.count(), 1)
+            self.assertEqual(Client.query.count(), 1)
+            self.assertEqual(Product.query.count(), 1)
+            self.assertEqual(Inventory.query.count(), 1)
+            self.assertEqual(Sale.query.count(), 1)
+            self.assertEqual(SaleItem.query.count(), 1)
+            self.assertEqual(StoreState.query.count(), 1)
+            self.assertEqual(float(Inventory.query.first().quantity), 10.0)
+            self.assertEqual(StoreState.query.first().payload["sales"][0]["id"], "sale-001")
+
+    def test_relational_snapshot_sync_rejects_duplicate_product_code_without_partial_commit(self):
+        token = self._token()
+        headers = {"Authorization": f"Bearer {token}"}
+        snapshot = {"products": [
+            {"id": "product-a", "nome": "Produto A", "code": "DUPLICADO", "preco": 1, "qtd": 1},
+            {"id": "product-b", "nome": "Produto B", "code": "DUPLICADO", "preco": 1, "qtd": 1},
+        ]}
+        response = self.client.put("/api/sync/snapshot", headers=headers,
+                                   json={"state": snapshot, "version": 0})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.get_json()["code"], "DUPLICATE_PRODUCT_CODE")
+
+        from backend.models import Product, StoreState
+        with self.app.app_context():
+            self.assertEqual(Product.query.count(), 0)
+            self.assertEqual(StoreState.query.count(), 0)
+
+
+
+    def test_relational_snapshot_rejects_non_object_json_body(self):
+        token = self._token()
+        response = self.client.put(
+            "/api/sync/snapshot",
+            headers={"Authorization": f"Bearer {token}"},
+            json=["not", "an", "object"],
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("objeto JSON", response.get_json()["error"])
+
+    def test_relational_snapshot_validates_sale_line_before_replacing_existing_items(self):
+        token = self._token()
+        headers = {"Authorization": f"Bearer {token}"}
+        initial = {
+            "sales": [{
+                "id": "sale-keep",
+                "total": 10,
+                "items": [{"nome": "Item existente", "qty": 1, "preco": 10, "subtotal": 10}],
+            }]
+        }
+        first = self.client.put(
+            "/api/sync/snapshot", headers=headers,
+            json={"state": initial, "version": 0},
+        )
+        self.assertEqual(first.status_code, 200)
+
+        invalid = {
+            "sales": [{
+                "id": "sale-keep",
+                "total": 10,
+                "subtotal": 10,
+                "items": [{"nome": "Item inválido", "qty": None, "preco": 10, "subtotal": 10}],
+            }]
+        }
+        rejected = self.client.put(
+            "/api/sync/snapshot", headers=headers,
+            json={"state": invalid, "version": 1},
+        )
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("quantity", rejected.get_json()["error"])
+
+        from backend.models import SaleItem
+        with self.app.app_context():
+            saved = SaleItem.query.filter_by(sale_id="sale-keep").all()
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(saved[0].product_name, "Item existente")
+
+    def test_relational_snapshot_applies_percentage_discount_to_sale_line(self):
+        token = self._token()
+        response = self.client.put(
+            "/api/sync/snapshot",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"state": {
+                "sales": [{
+                    "id": "sale-discount",
+                    "subtotal": 50,
+                    "total": 45,
+                    "items": [{
+                        "nome": "Produto com desconto",
+                        "qty": 1,
+                        "preco": 50,
+                        "discount": 10,
+                    }],
+                }]
+            }, "version": 0},
+        )
+        self.assertEqual(response.status_code, 200, response.get_json())
+
+        from backend.models import SaleItem
+        with self.app.app_context():
+            line = SaleItem.query.filter_by(sale_id="sale-discount").one()
+            self.assertEqual(float(line.line_total), 45.0)
+            self.assertEqual(float(line.discount), 5.0)
+
+    def test_operator_cannot_create_or_change_product_master_data_via_snapshot(self):
+        with self.app.app_context():
+            store = Store.query.first()
+            from backend.models import Product
+            db.session.add(Product(
+                id="operator-protected-product", store_id=store.id,
+                nome="Produto original", code="SKU-ORIGINAL",
+                unit="UN", preco=10, qtd=5, min_stock=0, sold=0,
+                active=True, raw_data={},
+            ))
+            db.session.add(User(
+                store_id=store.id,
+                username="operador-sync",
+                name="Operador",
+                password_hash=generate_password_hash("senha-de-teste"),
+                role="operador",
+            ))
+            db.session.commit()
+
+        login = self.client.post("/api/auth/login", json={
+            "username": "operador-sync", "password": "senha-de-teste"
+        })
+        token = login.get_json()["access_token"]
+        response = self.client.put(
+            "/api/sync/snapshot",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"state": {"products": [{
+                "id": "operator-protected-product",
+                "nome": "Produto alterado",
+                "code": "SKU-ORIGINAL",
+                "unit": "UN",
+                "preco": 99,
+                "qtd": 5,
+                "min_stock": 0,
+                "sold": 0,
+                "active": True,
+            }]}, "version": 0},
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.get_json()["code"], "PRODUCT_WRITE_FORBIDDEN")
+
+        from backend.models import Product
+        with self.app.app_context():
+            product = db.session.get(Product, "operator-protected-product")
+            self.assertEqual(product.nome, "Produto original")
+            self.assertEqual(float(product.preco), 10.0)
+
+
+    def test_operator_cannot_create_fidelity_config_via_snapshot(self):
+        with self.app.app_context():
+            store = Store.query.first()
+            db.session.add(User(
+                store_id=store.id,
+                username="operador-fidelidade",
+                name="Operador",
+                password_hash=generate_password_hash("senha-de-teste"),
+                role="operador",
+            ))
+            db.session.commit()
+
+        login = self.client.post("/api/auth/login", json={
+            "username": "operador-fidelidade", "password": "senha-de-teste"
+        })
+        token = login.get_json()["access_token"]
+        response = self.client.put(
+            "/api/sync/snapshot",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"state": {"fidelity": {"enabled": False}}, "version": 0},
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.get_json()["code"], "FIDELITY_CONFIG_WRITE_FORBIDDEN")
+
+        from backend.models import FidelityConfig
+        with self.app.app_context():
+            self.assertEqual(FidelityConfig.query.count(), 0)
+
+    def test_missing_historical_cashier_session_is_not_reassigned(self):
+        token = self._token()
+        response = self.client.put(
+            "/api/sync/snapshot",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"state": {
+                "pdvSession": {"id": "current-session", "operatorName": "Operador"},
+                "sales": [{
+                    "id": "sale-old-session",
+                    "cashierSession": "historical-session-not-imported",
+                    "total": 1,
+                    "items": [],
+                }],
+            }, "version": 0},
+        )
+        self.assertEqual(response.status_code, 200, response.get_json())
+
+        from backend.models import Sale
+        with self.app.app_context():
+            sale = Sale.query.filter_by(id="sale-old-session").one()
+            self.assertIsNone(sale.cashier_session_id)
+            self.assertEqual(sale.raw_data["cashierSession"], "historical-session-not-imported")
 
 if __name__ == "__main__":
     unittest.main()
