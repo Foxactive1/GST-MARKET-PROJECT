@@ -26,7 +26,9 @@ pedidos: ['admin'],
 
 relatorios: ['admin'],
 
-'price-monitor': ['admin']
+'price-monitor': ['admin'],
+
+'price-survey': ['admin']
 
 };
 
@@ -54,6 +56,8 @@ fidelidade: () => window.fidelidade,
 pedidos: () => window.pedidos,
 
 'price-monitor': () => window.priceIntelligence,
+
+'price-survey': () => window.priceSurvey,
 
 login: () => window.auth || null
 
@@ -316,6 +320,8 @@ pedidos:'Pedidos de Compra',
 
 'price-monitor':'Inteligência de Preços',
 
+'price-survey':'Coleta de Preços',
+
 login:'Login'
 
 };
@@ -444,7 +450,9 @@ fidelidade:'Fidelidade',
 
 pedidos:'Pedidos de Compra',
 
-'price-monitor':'Inteligência de Preços'
+'price-monitor':'Inteligência de Preços',
+
+'price-survey':'Coleta de Preços'
 
 };
 
