@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 from werkzeug.security import generate_password_hash
@@ -226,6 +227,62 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(items[0]["id"], "quote-001")
         self.assertEqual(items[0]["productId"], "legacy-product-id")
         self.assertEqual(items[0]["price"], 24.9)
+
+    def test_existing_price_history_can_be_linked_to_store_product(self):
+        from backend.models import PriceHistory, Product
+
+        headers = {"Authorization": f"Bearer {self._token()}"}
+        with self.app.app_context():
+            store = Store.query.first()
+            db.session.add(Product(
+                id="product-link-001", store_id=store.id, nome="Arroz 5kg",
+                unit="UN", preco=25.90, qtd=10, min_stock=0, sold=0,
+                active=True, raw_data={},
+            ))
+            db.session.add(PriceHistory(
+                id="quote-unlinked-001", store_id=store.id, product_id=None,
+                product_name="Arroz tipo 1 5kg", price=24.90,
+                source="Mercado Livre", observed_at=datetime.now(timezone.utc),
+                raw_data={"productId": "legacy-invalid-id"},
+            ))
+            db.session.commit()
+
+        linked = self.client.put(
+            "/api/prices/history/quote-unlinked-001",
+            headers=headers, json={"productId": "product-link-001"},
+        )
+        self.assertEqual(linked.status_code, 200, linked.get_json())
+        self.assertEqual(linked.get_json()["item"]["productId"], "product-link-001")
+        with self.app.app_context():
+            quote = PriceHistory.query.get("quote-unlinked-001")
+            self.assertEqual(quote.product_id, "product-link-001")
+
+    def test_price_history_link_rejects_product_from_another_store(self):
+        from backend.models import PriceHistory, Product
+
+        headers = {"Authorization": f"Bearer {self._token()}"}
+        with self.app.app_context():
+            store = Store.query.first()
+            other = Store(name="Outra Loja")
+            db.session.add(other)
+            db.session.flush()
+            db.session.add(Product(
+                id="foreign-product-001", store_id=other.id, nome="Produto externo",
+                unit="UN", preco=10, qtd=1, min_stock=0, sold=0,
+                active=True, raw_data={},
+            ))
+            db.session.add(PriceHistory(
+                id="quote-store-safe-001", store_id=store.id, product_id=None,
+                product_name="Produto", price=9, source="Concorrente",
+                observed_at=datetime.now(timezone.utc), raw_data={},
+            ))
+            db.session.commit()
+
+        rejected = self.client.put(
+            "/api/prices/history/quote-store-safe-001",
+            headers=headers, json={"productId": "foreign-product-001"},
+        )
+        self.assertEqual(rejected.status_code, 404)
 
     def test_price_history_is_store_scoped(self):
         token = self._token()
