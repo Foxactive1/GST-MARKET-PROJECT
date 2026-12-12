@@ -320,7 +320,19 @@ window.gstApi = (function () {
   // RESTAURAÇÃO DO ESTADO
   // ============================================================
 
-  async function restoreState() {
+  async function restoreState(options = {}) {
+    // O IndexedDB precisa terminar a hidratação antes de qualquer leitura do snapshot.
+    if (window.state?.ready && typeof window.state.ready.then === 'function') {
+      await window.state.ready;
+    }
+
+    // O modo offline não deve repetir chamadas de rede nem iniciar reconciliação remota.
+    if (options.offline === true) {
+      bootRestoreCompleted = true;
+      console.warn('[GST API] Inicialização offline: snapshot local preservado; sincronização remota adiada.');
+      return false;
+    }
+
     if (!isConfigured()) {
       console.warn(
         '[GST API] API não configurada. Aplicação continuará local.'
@@ -438,6 +450,28 @@ window.gstApi = (function () {
       }
 
       // --------------------------------------------------------
+      // SERVIDOR SEM ESTADO + BACKUP LOCAL
+      // Nunca enviar automaticamente dados antigos para uma loja remota vazia.
+      // O backup permanece intacto e exige reconciliação explícita.
+      // --------------------------------------------------------
+
+      if (!result.state && localPending) {
+        markConflict(
+          localSnapshot,
+          null,
+          version,
+          'SERVER_STATE_MISSING_WITH_LOCAL_PENDING',
+          localOwner
+        );
+        bootRestoreCompleted = true;
+        showToast(
+          'A loja ainda não possui estado no servidor, mas há um backup local pendente. O envio automático foi bloqueado para evitar restaurar dados antigos.',
+          'warning'
+        );
+        return false;
+      }
+
+      // --------------------------------------------------------
       // EXISTEM ALTERAÇÕES LOCAIS PENDENTES
       // --------------------------------------------------------
 
@@ -503,17 +537,28 @@ window.gstApi = (function () {
       bootRestoreCompleted = true;
 
       const initialSnapshot = getLocalSnapshot();
+      const hasLocalData = !!initialSnapshot && (
+        ['products', 'clients', 'suppliers', 'sales', 'suspendedSales', 'priceHistory']
+          .some(key => Array.isArray(initialSnapshot[key]) && initialSnapshot[key].length > 0) ||
+        !!initialSnapshot.pdvSession ||
+        (initialSnapshot.favorites && Object.keys(initialSnapshot.favorites).length > 0)
+      );
 
-      if (initialSnapshot) {
-        queueStateSave(initialSnapshot);
-
-        console.log(
-          '[GST API] Servidor sem estado. Enviando baseline local.'
+      if (hasLocalData) {
+        markConflict(
+          initialSnapshot,
+          null,
+          version,
+          'SERVER_STATE_MISSING_WITH_LOCAL_BACKUP',
+          localOwner
         );
+        showToast(
+          'O servidor está sem estado e este dispositivo possui dados locais. O backup foi preservado; sincronize somente após revisar a origem dos dados.',
+          'warning'
+        );
+        console.warn('[GST API] Bootstrap bloqueado: backup local requer reconciliação explícita.');
       } else {
-        console.warn(
-          '[GST API] Servidor sem estado e sem snapshot local.'
-        );
+        console.warn('[GST API] Servidor sem estado e snapshot local vazio. Aguardando a primeira gravação normal.');
       }
 
       return false;

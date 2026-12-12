@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * ESTADO CENTRALIZADO — VERSÃO 2.2.0 (2026-12-11)
+ * ESTADO CENTRALIZADO — VERSÃO 2.3.0 (2026-12-12)
  * ============================================================================
  *
  * Novidades 2.2.0:
@@ -18,7 +18,7 @@
  *   pdv-favorite-products) para dentro do estado central.
  *
  * @author Dione Castro Alves - InNovaIdeia
- * @version 2.2.0
+ * @version 2.3.0
  */
 
 window.state = (function() {

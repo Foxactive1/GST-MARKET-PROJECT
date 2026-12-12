@@ -113,15 +113,7 @@ async function bootApplication(){
     return;
   }
 
-  // ===== NOVO =====
-  if (window.gstApi?.isConfigured?.()) {
-    try {
-      await window.gstApi.restoreState();
-    } catch (err) {
-      console.warn('[boot] restoreState falhou:', err.message);
-    }
-  }
-  // ================
+  // A restauração do estado é responsabilidade de auth.restoreSession()/login().
 
   const user = window.auth.getUser();
   const defaultView = user.role === 'admin' ? 'dashboard' : 'pdv';
