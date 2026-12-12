@@ -33,10 +33,13 @@ jobs:
           pip install -r requirements.txt
 
       - name: Compile Python modules
-        run: python -m compileall -q backend
+        run: python -m compileall -q backend tools/price_extractor
 
       - name: Run API tests
         run: python -m unittest discover -s backend/tests -v
+
+      - name: Run Price Extractor tests
+        run: python -m unittest discover -s tools/price_extractor/tests -v
 
       - name: Check JavaScript syntax
         run: |
