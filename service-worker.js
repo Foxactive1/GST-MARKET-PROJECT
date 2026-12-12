@@ -1,47 +1,78 @@
-/**
- * Service Worker - Supermercado Pro (Gst Tech)
- * Desenvolvido por: Dione Castro Alves - InNovaIdeia
- * Refatorado: Performance + PWA
- *
- * Estratégias de Cache:
- * - Cache First:             Assets estáticos (CSS, JS, fontes, ícones)
- * - Cache First (CDN):       Recursos externos — cache isolado
- * - Network First:           API e dados dinâmicos
- * - Stale While Revalidate:  Páginas HTML
- */
-
-const CACHE_VERSION = 'v1.0.6';
-
-// Caches separados por tipo — facilita invalidação seletiva
-const CACHE_STATIC  = `gst-static-${CACHE_VERSION}`;
-const CACHE_CDN     = `gst-cdn-${CACHE_VERSION}`;
-const CACHE_DYNAMIC = `gst-dynamic-${CACHE_VERSION}`;
-const CACHE_IMAGES  = `gst-images-${CACHE_VERSION}`;
-
-// Todos os caches válidos nesta versão
-const VALID_CACHES = [CACHE_STATIC, CACHE_CDN, CACHE_DYNAMIC, CACHE_IMAGES];
 
 /**
- * Base URL derivada da localização do próprio SW.
- * Garante funcionamento em root ("/") e subdiretórios ("/app/", etc.)
- * sem hardcoding de caminhos absolutos.
+ * ============================================================================
+ * SERVICE WORKER — GST MARKET PRO
+ * ============================================================================
+ * Desenvolvido por: Dione Castro Alves — InNovaIdeia
+ * Versão: 1.0.7
  *
- * Exemplo:
- *   SW em http://localhost:26543/service-worker.js
- *   → BASE = "http://localhost:26543/"
+ * Estratégias:
+ * - Cache First: assets estáticos versionados.
+ * - Cache First: recursos CDN, com cache isolado.
+ * - Network First: API pública e recursos dinâmicos permitidos.
+ * - Stale While Revalidate: documentos HTML.
+ * - Network Only: requisições autenticadas.
  *
- *   SW em https://example.com/app/service-worker.js
- *   → BASE = "https://example.com/app/"
+ * Segurança:
+ * - Nunca armazena respostas autenticadas.
+ * - Não armazena respostas não-GET.
+ * - Não armazena respostas HTTP de erro.
+ * - Limpa somente caches pertencentes ao GST Market.
+ * - Não apaga IndexedDB nem localStorage.
+ *
+ * IMPORTANTE:
+ * A sincronização dos dados de negócio permanece sob
+ * responsabilidade do api-client.js.
+ * ============================================================================
  */
-const BASE = self.location.href.replace(/\/[^/]*$/, '/');
 
-// Assets locais — pré-cache no install (endereços resolvidos via BASE)
+'use strict';
+
+// ============================================================================
+// CONFIGURAÇÃO
+// ============================================================================
+
+const CACHE_VERSION = 'v1.0.7';
+
+const CACHE_PREFIX = 'gst-';
+
+const CACHE_STATIC  = `${CACHE_PREFIX}static-${CACHE_VERSION}`;
+const CACHE_CDN     = `${CACHE_PREFIX}cdn-${CACHE_VERSION}`;
+const CACHE_DYNAMIC = `${CACHE_PREFIX}dynamic-${CACHE_VERSION}`;
+const CACHE_IMAGES  = `${CACHE_PREFIX}images-${CACHE_VERSION}`;
+
+const VALID_CACHES = [
+  CACHE_STATIC,
+  CACHE_CDN,
+  CACHE_DYNAMIC,
+  CACHE_IMAGES
+];
+
+const MAX_CACHE_SIZE = {
+  dynamic: 50,
+  images: 30,
+  cdn: 40
+};
+
+const BASE_URL = new URL('./', self.location.href);
+
+const BASE = BASE_URL.href;
+
+// ============================================================================
+// ASSETS ESTÁTICOS
+// ============================================================================
+
 const STATIC_ASSETS = [
   BASE,
   `${BASE}index.html`,
   `${BASE}manifest.json`,
+
+  // CSS
   `${BASE}css/style.css`,
   `${BASE}css/interface-polish.css`,
+
+  // Núcleo JavaScript
+  `${BASE}js/idb-store.js`,
   `${BASE}js/app.js`,
   `${BASE}js/utils.js`,
   `${BASE}js/state.js`,
@@ -50,8 +81,14 @@ const STATIC_ASSETS = [
   `${BASE}js/theme.js`,
   `${BASE}js/commands.js`,
   `${BASE}js/init.js`,
+
+  // Componentes
   `${BASE}js/components/modals.js`,
+
+  // Autenticação
   `${BASE}js/modules/auth.js`,
+
+  // Módulos
   `${BASE}js/modules/dashboard.js`,
   `${BASE}js/modules/pdv.js`,
   `${BASE}js/modules/estoque.js`,
@@ -63,218 +100,511 @@ const STATIC_ASSETS = [
   `${BASE}js/modules/price-intelligence.js`,
   `${BASE}js/modules/price-monitor.js`,
   `${BASE}js/modules/price-survey.js`,
-  `${BASE}icons/gst-market.svg`,
+
+  // Ícones
+  `${BASE}icons/gst-market.svg`
 ];
 
-// CDN — cache isolado para não contaminar CACHE_STATIC
+// ============================================================================
+// ASSETS CDN
+// ============================================================================
+
 const CDN_ASSETS = [
   'https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css',
+
   'https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css',
+
   'https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js',
-  'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap',
+
+  'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap'
 ];
 
-// Limites de tamanho dos caches dinâmicos
-const MAX_CACHE_SIZE = { dynamic: 50, images: 30 };
+// ============================================================================
+// HELPERS
+// ============================================================================
 
-// ============================================
-// Install — pré-cache com resiliência
-// CORREÇÃO: Promise.all → Promise.allSettled
-// Uma falha de asset não aborta mais o install inteiro
-// ============================================
+function isHttpRequest(request) {
+  return request.url.startsWith('http://') ||
+         request.url.startsWith('https://');
+}
+
+function isSameOrigin(url) {
+  return url.origin === self.location.origin;
+}
+
+function isCdnResource(url) {
+  return [
+    'cdn.jsdelivr.net',
+    'fonts.googleapis.com',
+    'fonts.gstatic.com',
+    'cdnjs.cloudflare.com'
+  ].includes(url.hostname);
+}
+
+function isStaticAsset(url) {
+  return /\.(css|js|woff2?|ttf|eot|svg|ico)$/i.test(url.pathname);
+}
+
+function isImage(url) {
+  return /\.(jpe?g|png|gif|webp|avif)$/i.test(url.pathname);
+}
+
+function isApiRequest(url) {
+  const basePath = BASE_URL.pathname.replace(/\/$/, '');
+
+  return (
+    url.pathname.startsWith(`${basePath}/api/`) ||
+    url.pathname.startsWith(`${basePath}/data/`) ||
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/data/')
+  );
+}
+
+function isCacheableResponse(response) {
+  if (!response || response.status !== 200) {
+    return false;
+  }
+
+  if (response.type === 'opaque') {
+    return false;
+  }
+
+  if (response.headers.has('Set-Cookie')) {
+    return false;
+  }
+
+  const cacheControl = (
+    response.headers.get('Cache-Control') || ''
+  ).toLowerCase();
+
+  if (
+    cacheControl.includes('no-store') ||
+    cacheControl.includes('private')
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function hasSensitiveRequest(request) {
+  return (
+    request.headers.has('Authorization') ||
+    request.headers.has('Cookie')
+  );
+}
+
+// ============================================================================
+// INSTALL
+// ============================================================================
+
 self.addEventListener('install', event => {
-  console.log('[SW] Instalando...');
+  console.log(`[SW] Instalando ${CACHE_VERSION}`);
 
   event.waitUntil(
     Promise.all([
-      // Cache de assets locais
-      caches.open(CACHE_STATIC).then(cache =>
-        Promise.allSettled(
-          STATIC_ASSETS.map(url =>
-            cache.add(url).catch(err =>
-              console.warn(`[SW] Falha ao cachear ${url}:`, err)
-            )
-          )
-        )
-      ),
-      // Cache de recursos CDN — separado
-      caches.open(CACHE_CDN).then(cache =>
-        Promise.allSettled(
-          CDN_ASSETS.map(url =>
-            cache.add(url).catch(err =>
-              console.warn(`[SW] Falha ao cachear CDN ${url}:`, err)
-            )
-          )
-        )
-      ),
-    ]).then(() => {
-      console.log('[SW] Instalação completa');
+      cacheStaticAssets(),
+      cacheCdnAssets()
+    ])
+    .then(() => {
+      console.log('[SW] Instalação concluída.');
+
+      return self.skipWaiting();
+    })
+    .catch(error => {
+      console.error('[SW] Erro na instalação:', error);
+
+      // A falha de um asset individual não impede o SW
+      // de ser instalado, mas falhas estruturais são registradas.
       return self.skipWaiting();
     })
   );
 });
 
-// ============================================
-// Activate — limpa caches obsoletos
-// ============================================
+async function cacheStaticAssets() {
+  const cache = await caches.open(CACHE_STATIC);
+
+  const results = await Promise.allSettled(
+    STATIC_ASSETS.map(async url => {
+      try {
+        const response = await fetch(url, {
+          cache: 'reload'
+        });
+
+        if (!isCacheableResponse(response)) {
+          throw new Error(
+            `Resposta não armazenável: ${response.status} — ${url}`
+          );
+        }
+
+        await cache.put(url, response);
+
+        return url;
+
+      } catch (error) {
+        console.warn(
+          '[SW] Asset não armazenado:',
+          url,
+          error.message
+        );
+
+        throw error;
+      }
+    })
+  );
+
+  const failed = results.filter(
+    result => result.status === 'rejected'
+  ).length;
+
+  console.log(
+    `[SW] Assets estáticos: ${STATIC_ASSETS.length - failed}/${STATIC_ASSETS.length}`
+  );
+}
+
+async function cacheCdnAssets() {
+  const cache = await caches.open(CACHE_CDN);
+
+  const results = await Promise.allSettled(
+    CDN_ASSETS.map(async url => {
+      try {
+        const response = await fetch(url);
+
+        if (!isCacheableResponse(response)) {
+          throw new Error(
+            `CDN retornou resposta não armazenável: ${url}`
+          );
+        }
+
+        await cache.put(url, response);
+
+        return url;
+
+      } catch (error) {
+        console.warn(
+          '[SW] CDN indisponível:',
+          url,
+          error.message
+        );
+
+        throw error;
+      }
+    })
+  );
+
+  const failed = results.filter(
+    result => result.status === 'rejected'
+  ).length;
+
+  console.log(
+    `[SW] CDN: ${CDN_ASSETS.length - failed}/${CDN_ASSETS.length}`
+  );
+}
+
+// ============================================================================
+// ACTIVATE
+// ============================================================================
+
 self.addEventListener('activate', event => {
-  console.log('[SW] Ativando...');
+  console.log(`[SW] Ativando ${CACHE_VERSION}`);
 
   event.waitUntil(
     Promise.all([
-      // Remove caches de versões anteriores
-      caches.keys().then(keys =>
-        Promise.all(
-          keys
-            .filter(key => !VALID_CACHES.includes(key))
-            .map(key => {
-              console.log('[SW] Removendo cache obsoleto:', key);
-              return caches.delete(key);
-            })
-        )
-      ),
-      // PERF: Habilita Navigation Preload (~300ms de ganho em suporte)
-      self.registration.navigationPreload?.enable(),
-    ]).then(() => {
-      console.log('[SW] Ativação completa');
-      return self.clients.claim();
+      removeObsoleteCaches(),
+      enableNavigationPreload()
+    ])
+    .then(() => self.clients.claim())
+    .then(() => {
+      console.log('[SW] Ativação concluída.');
     })
   );
 });
 
-// ============================================
-// Fetch — roteamento por estratégia
-// ============================================
+async function removeObsoleteCaches() {
+  const keys = await caches.keys();
+
+  const obsolete = keys.filter(key =>
+    key.startsWith(CACHE_PREFIX) &&
+    !VALID_CACHES.includes(key)
+  );
+
+  await Promise.all(
+    obsolete.map(async key => {
+      console.log('[SW] Removendo cache antigo:', key);
+
+      return caches.delete(key);
+    })
+  );
+
+  console.log(
+    `[SW] Caches antigos removidos: ${obsolete.length}`
+  );
+}
+
+async function enableNavigationPreload() {
+  try {
+    if (self.registration.navigationPreload) {
+      await self.registration.navigationPreload.enable();
+    }
+  } catch (error) {
+    console.warn(
+      '[SW] Navigation Preload indisponível:',
+      error
+    );
+  }
+}
+
+// ============================================================================
+// FETCH
+// ============================================================================
+
 self.addEventListener('fetch', event => {
-  const { request } = event;
+  const request = event.request;
+
+  if (request.method !== 'GET') {
+    return;
+  }
+
+  if (!isHttpRequest(request)) {
+    return;
+  }
+
   const url = new URL(request.url);
 
-  // Ignora métodos não-GET e protocolos não-http
-  if (request.method !== 'GET' || !url.protocol.startsWith('http')) return;
-
-  // Roteamento por tipo de recurso
-  if (isCdnResource(url))    return event.respondWith(cacheFirst(request, CACHE_CDN));
-  if (isStaticAsset(url))    return event.respondWith(cacheFirst(request, CACHE_STATIC));
-  if (isImage(url))          return event.respondWith(cacheFirst(request, CACHE_IMAGES));
-  // Respostas autenticadas nunca entram no Cache API do navegador.
-  if (isApiRequest(url) && request.headers.has('Authorization')) {
-    return event.respondWith(fetch(request));
+  // Não interceptar extensões de navegador ou origens não previstas.
+  if (
+    !isSameOrigin(url) &&
+    !isCdnResource(url)
+  ) {
+    return;
   }
-  if (isApiRequest(url))     return event.respondWith(networkFirst(request, CACHE_DYNAMIC));
-  /* default: HTML pages */  event.respondWith(staleWhileRevalidate(request, CACHE_DYNAMIC));
+
+  // Documentos HTML
+  if (request.mode === 'navigate') {
+    event.respondWith(
+      staleWhileRevalidate(request, CACHE_DYNAMIC)
+    );
+
+    return;
+  }
+
+  // CDN
+  if (isCdnResource(url)) {
+    event.respondWith(
+      cacheFirst(request, CACHE_CDN)
+    );
+
+    return;
+  }
+
+  // API
+  if (isApiRequest(url)) {
+
+    // Nunca armazenar dados autenticados.
+    if (hasSensitiveRequest(request)) {
+      event.respondWith(fetch(request));
+      return;
+    }
+
+    event.respondWith(
+      networkFirst(request, CACHE_DYNAMIC)
+    );
+
+    return;
+  }
+
+  // Arquivos estáticos
+  if (isStaticAsset(url)) {
+    event.respondWith(
+      cacheFirst(request, CACHE_STATIC)
+    );
+
+    return;
+  }
+
+  // Imagens
+  if (isImage(url)) {
+    event.respondWith(
+      cacheFirst(request, CACHE_IMAGES)
+    );
+
+    return;
+  }
+
+  // Demais recursos da aplicação.
+  event.respondWith(
+    staleWhileRevalidate(request, CACHE_DYNAMIC)
+  );
 });
 
-// ============================================
-// Estratégias de Cache
-// ============================================
+// ============================================================================
+// CACHE FIRST
+// ============================================================================
 
-/**
- * Cache First
- * Serve do cache; busca na rede apenas se ausente.
- * Ideal para: assets estáticos, CDN, ícones.
- */
 async function cacheFirst(request, cacheName) {
+  const cache = await caches.open(cacheName);
+
   try {
-    const cache  = await caches.open(cacheName);
     const cached = await cache.match(request);
-    if (cached) return cached;
+
+    if (cached) {
+      return cached;
+    }
 
     const response = await fetch(request);
-    if (response?.status === 200) {
-      cache.put(request, response.clone());
+
+    if (isCacheableResponse(response)) {
+      await cache.put(request, response.clone());
+
+      await trimCache(
+        cacheName,
+        cacheName === CACHE_IMAGES
+          ? MAX_CACHE_SIZE.images
+          : cacheName === CACHE_CDN
+            ? MAX_CACHE_SIZE.cdn
+            : MAX_CACHE_SIZE.dynamic
+      );
     }
+
     return response;
-  } catch (err) {
-    console.warn('[SW] cacheFirst falhou:', err);
+
+  } catch (error) {
+    console.warn('[SW] Cache First:', error);
+
+    const cached = await cache.match(request);
+
+    if (cached) {
+      return cached;
+    }
+
     return offlinePage();
   }
 }
 
-/**
- * Network First
- * Tenta a rede; usa cache como fallback offline.
- * Ideal para: chamadas de API, dados dinâmicos.
- */
+// ============================================================================
+// NETWORK FIRST
+// ============================================================================
+
 async function networkFirst(request, cacheName) {
   try {
     const response = await fetch(request);
-    if (response?.status === 200) {
-      const cache = await caches.open(cacheName);
-      await cache.put(request, response.clone());
-      trimCache(cacheName, MAX_CACHE_SIZE.dynamic); // fire-and-forget intencional
+
+    if (!isCacheableResponse(response)) {
+      return response;
     }
+
+    const cache = await caches.open(cacheName);
+
+    await cache.put(
+      request,
+      response.clone()
+    );
+
+    await trimCache(
+      cacheName,
+      MAX_CACHE_SIZE.dynamic
+    );
+
     return response;
-  } catch (err) {
-    console.warn('[SW] networkFirst: rede indisponível, tentando cache');
-    const cached = await caches.match(request);
-    return cached ?? offlinePage();
+
+  } catch (error) {
+    console.warn(
+      '[SW] Network First: rede indisponível.'
+    );
+
+    const cache = await caches.open(cacheName);
+
+    const cached = await cache.match(request);
+
+    if (cached) {
+      return cached;
+    }
+
+    return offlineApiResponse();
   }
 }
 
-/**
- * Stale While Revalidate
- * Serve do cache imediatamente e atualiza em background.
- * Ideal para: páginas HTML.
- *
- * CORREÇÃO: versão anterior retornava Promise em vez de Response
- * quando não havia cache — causava falha silenciosa.
- */
+// ============================================================================
+// STALE WHILE REVALIDATE
+// ============================================================================
+
 async function staleWhileRevalidate(request, cacheName) {
-  const cache  = await caches.open(cacheName);
+  const cache = await caches.open(cacheName);
+
   const cached = await cache.match(request);
 
-  // Revalidação em background — não bloqueia a resposta
   const networkFetch = fetch(request)
-    .then(response => {
-      if (response?.status === 200) {
-        cache.put(request, response.clone());
+    .then(async response => {
+      if (isCacheableResponse(response)) {
+        await cache.put(
+          request,
+          response.clone()
+        );
+
+        await trimCache(
+          cacheName,
+          MAX_CACHE_SIZE.dynamic
+        );
       }
+
       return response;
     })
-    .catch(() => null);
+    .catch(error => {
+      console.warn(
+        '[SW] Revalidação indisponível:',
+        error
+      );
 
-  // Retorna cache imediatamente se disponível; aguarda rede se não
-  // CORREÇÃO: await garante Response, não Promise
-  return cached ?? (await networkFetch) ?? offlinePage();
+      return null;
+    });
+
+  if (cached) {
+    // Atualização em segundo plano.
+    return cached;
+  }
+
+  return (
+    await networkFetch
+  ) || offlinePage();
 }
 
-// ============================================
-// Helpers de classificação de URL
-// ============================================
+// ============================================================================
+// CACHE SIZE
+// ============================================================================
 
-function isCdnResource(url) {
-  return url.hostname.includes('cdn.jsdelivr.net') ||
-         url.hostname.includes('fonts.googleapis.com') ||
-         url.hostname.includes('fonts.gstatic.com') ||
-         url.hostname.includes('cdnjs.cloudflare.com');
-}
-
-function isStaticAsset(url) {
-  return /\.(css|js|woff2?|ttf|eot|svg|ico)$/.test(url.pathname);
-}
-
-function isImage(url) {
-  return /\.(jpe?g|png|gif|webp|avif)$/.test(url.pathname);
-}
-
-function isApiRequest(url) {
-  return url.pathname.startsWith('/api/') || url.pathname.startsWith('/data/');
-}
-
-// ============================================
-// Limite de tamanho do cache dinâmico
-// ============================================
 async function trimCache(cacheName, maxSize) {
-  const cache = await caches.open(cacheName);
-  const keys  = await cache.keys();
-  if (keys.length > maxSize) {
-    await Promise.all(keys.slice(0, keys.length - maxSize).map(k => cache.delete(k)));
+  try {
+    const cache = await caches.open(cacheName);
+
+    const keys = await cache.keys();
+
+    if (keys.length <= maxSize) {
+      return;
+    }
+
+    const excess = keys.slice(
+      0,
+      keys.length - maxSize
+    );
+
+    await Promise.all(
+      excess.map(request =>
+        cache.delete(request)
+      )
+    );
+
+  } catch (error) {
+    console.warn(
+      '[SW] Erro ao limitar cache:',
+      error
+    );
   }
 }
 
-// ============================================
-// Página offline (fallback HTML)
-// ============================================
+// ============================================================================
+// OFFLINE RESPONSES
+// ============================================================================
+
 function offlinePage() {
   return new Response(
     `<!DOCTYPE html>
@@ -282,71 +612,167 @@ function offlinePage() {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Offline — Gst Tech</title>
+  <title>Offline — GST Market</title>
   <style>
     body {
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      display: flex; align-items: center; justify-content: center;
-      min-height: 100vh; margin: 0;
-      background: linear-gradient(135deg, #0d6efd 0%, #0a58ca 100%);
-      color: #fff; text-align: center; padding: 1.5rem;
+      font-family: system-ui, sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      margin: 0;
+      padding: 24px;
+      box-sizing: border-box;
+      background: #0d6efd;
+      color: white;
+      text-align: center;
     }
-    .card { max-width: 480px; }
-    .icon { font-size: 4rem; margin-bottom: 1rem; }
-    h1 { font-size: 2rem; margin: 0 0 .75rem; }
-    p  { font-size: 1.1rem; opacity: .85; margin: 0 0 2rem; }
+    .card { max-width: 460px; }
+    .icon { font-size: 4rem; }
     button {
-      background: #fff; color: #0d6efd; border: none;
-      padding: .75rem 2rem; font-size: 1rem; font-weight: 600;
-      border-radius: 8px; cursor: pointer; transition: transform .15s;
+      padding: 12px 24px;
+      border: 0;
+      border-radius: 8px;
+      background: white;
+      color: #0d6efd;
+      font-weight: 600;
+      cursor: pointer;
     }
-    button:hover { transform: scale(1.04); }
   </style>
 </head>
 <body>
-  <div class="card">
+  <main class="card">
     <div class="icon">📡</div>
     <h1>Você está offline</h1>
-    <p>Verifique sua conexão e tente novamente.</p>
+    <p>Seus dados locais continuam preservados. Verifique sua conexão e tente novamente.</p>
     <button onclick="location.reload()">Tentar novamente</button>
-  </div>
+  </main>
 </body>
 </html>`,
     {
       status: 503,
       statusText: 'Service Unavailable',
-      headers: { 'Content-Type': 'text/html;charset=utf-8', 'Cache-Control': 'no-store' },
+      headers: {
+        'Content-Type': 'text/html;charset=utf-8',
+        'Cache-Control': 'no-store'
+      }
     }
   );
 }
 
-// ============================================
-// Mensagens do cliente (SKIP_WAITING, CACHE_URLS, CLEAR_CACHE)
-// ============================================
+function offlineApiResponse() {
+  return new Response(
+    JSON.stringify({
+      success: false,
+      offline: true,
+      message: 'API indisponível. Verifique sua conexão.'
+    }),
+    {
+      status: 503,
+      statusText: 'Service Unavailable',
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store'
+      }
+    }
+  );
+}
+
+// ============================================================================
+// MESSAGE EVENTS
+// ============================================================================
+
 self.addEventListener('message', event => {
-  const type = event.data?.type;
+  const message = event.data || {};
 
-  if (type === 'SKIP_WAITING') {
-    self.skipWaiting();
-  }
+  switch (message.type) {
 
-  if (type === 'CACHE_URLS') {
-    const urls = event.data.urls ?? [];
-    caches.open(CACHE_DYNAMIC)
-      .then(cache => Promise.allSettled(urls.map(u => cache.add(u))))
-      .catch(err => console.error('[SW] Erro ao cachear URLs:', err));
-  }
+    case 'SKIP_WAITING':
+      event.waitUntil(
+        self.skipWaiting()
+      );
+      break;
 
-  if (type === 'CLEAR_CACHE') {
-    caches.keys()
-      .then(keys => Promise.all(keys.map(k => caches.delete(k))))
-      .then(() => console.log('[SW] Todos os caches removidos'));
+    case 'CACHE_URLS':
+      event.waitUntil(
+        cacheAdditionalUrls(message.urls || [])
+      );
+      break;
+
+    case 'CLEAR_CACHE':
+      event.waitUntil(
+        clearGstCaches()
+      );
+      break;
+
+    case 'GET_VERSION':
+      if (event.ports && event.ports[0]) {
+        event.ports[0].postMessage({
+          version: CACHE_VERSION,
+          scope: self.registration.scope
+        });
+      }
+      break;
+
+    default:
+      console.warn(
+        '[SW] Mensagem desconhecida:',
+        message.type
+      );
   }
 });
 
-// ============================================
-// Background Sync
-// ============================================
+async function cacheAdditionalUrls(urls) {
+  const cache = await caches.open(CACHE_DYNAMIC);
+
+  const validUrls = urls.filter(value => {
+    try {
+      const url = new URL(value, BASE);
+
+      return (
+        isSameOrigin(url) &&
+        !isApiRequest(url)
+      );
+    } catch {
+      return false;
+    }
+  });
+
+  await Promise.allSettled(
+    validUrls.map(async value => {
+      const url = new URL(value, BASE);
+
+      const response = await fetch(url.href);
+
+      if (isCacheableResponse(response)) {
+        await cache.put(
+          url.href,
+          response.clone()
+        );
+      }
+    })
+  );
+}
+
+async function clearGstCaches() {
+  const keys = await caches.keys();
+
+  await Promise.all(
+    keys
+      .filter(key => key.startsWith(CACHE_PREFIX))
+      .map(key => caches.delete(key))
+  );
+
+  console.log('[SW] Caches GST removidos.');
+
+  // Atenção:
+  // Esta operação não remove IndexedDB ou localStorage.
+}
+
+// ============================================================================
+// BACKGROUND SYNC
+// ============================================================================
+
 self.addEventListener('sync', event => {
   if (event.tag === 'sync-data') {
     event.waitUntil(syncOfflineData());
@@ -354,31 +780,99 @@ self.addEventListener('sync', event => {
 });
 
 async function syncOfflineData() {
-  console.log('[SW] Sincronizando dados offline...');
-  // TODO: processar fila de operações pendentes (IndexedDB → API)
+  console.log(
+    '[SW] Evento de sincronização recebido.'
+  );
+
+  /*
+   * A sincronização de negócio é responsabilidade
+   * do js/api-client.js.
+   *
+   * Não implementar envio direto de snapshots aqui:
+   * isso poderia gerar duplicações, conflitos de versão
+   * e sobrescrita de dados.
+   *
+   * Próxima integração:
+   * - Ler operações pendentes do IndexedDB.
+   * - Notificar ou acionar mecanismo centralizado.
+   * - Preservar controle de idempotência.
+   */
 }
 
-// ============================================
-// Push Notifications
-// ============================================
+// ============================================================================
+// PUSH NOTIFICATIONS
+// ============================================================================
+
 self.addEventListener('push', event => {
-  if (!event.data) return;
-  const { title = 'Gst Tech', body = 'Nova notificação', data = {}, actions = [] } = event.data.json();
+  if (!event.data) {
+    return;
+  }
+
+  let payload;
+
+  try {
+    payload = event.data.json();
+  } catch (error) {
+    console.error(
+      '[SW] Payload push inválido:',
+      error
+    );
+
+    return;
+  }
+
+  const {
+    title = 'GST Market',
+    body = 'Você tem uma nova notificação.',
+    data = {},
+    actions = []
+  } = payload;
+
+  const iconUrl = new URL(
+    'icons/gst-market.svg',
+    BASE
+  ).href;
 
   event.waitUntil(
     self.registration.showNotification(title, {
       body,
-      icon: '/icons/gst-market.svg',
-      vibrate: [200, 100, 200],
+      icon: iconUrl,
       data,
       actions,
+      vibrate: [200, 100, 200]
     })
   );
 });
 
 self.addEventListener('notificationclick', event => {
   event.notification.close();
-  event.waitUntil(clients.openWindow(event.notification.data?.url ?? '/'));
+
+  const target = event.notification.data?.url;
+
+  let destination = BASE;
+
+  if (target) {
+    try {
+      const parsed = new URL(target, BASE);
+
+      if (parsed.origin === self.location.origin) {
+        destination = parsed.href;
+      }
+    } catch {
+      destination = BASE;
+    }
+  }
+
+  event.waitUntil(
+    self.clients.openWindow(destination)
+  );
 });
 
-console.log(`[SW] Carregado — ${CACHE_VERSION} | scope: ${self.registration?.scope ?? 'desconhecido'}`);
+// ============================================================================
+// DIAGNÓSTICO
+// ============================================================================
+
+console.log(
+  `[SW] GST Market ${CACHE_VERSION} carregado.`,
+  `Scope: ${self.registration?.scope || 'desconhecido'}`
+);
