@@ -39,6 +39,7 @@ connect-src 'self' https://api.mercadolibre.com https:;
 
 <!-- CSS -->
 <link rel="stylesheet" href="./css/style.css">
+<link rel="stylesheet" href="./css/admin-dark.css">
 
 <!-- Charts -->
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js" defer></script>
@@ -705,6 +706,7 @@ body {
 <script src="./js/components/pagination.js" defer ></script>
 <script src="./js/idb-store.js" defer></script>
 <script src="./js/state.js" defer></script>
+<script>try { if (!localStorage.getItem("theme")) localStorage.setItem("theme", "dark"); } catch (_) {}</script>
 <script src="./js/theme.js" defer></script>
 
 <!-- API — endereço público do backend e cliente de sincronização -->
@@ -719,6 +721,7 @@ body {
 
 <!-- Módulos -->
 <script src="./js/modules/dashboard.js" defer></script>
+<script src="./js/modules/admin-dashboard.js" defer></script>
 <script src="./js/modules/pdv.js" defer></script>
 <script src="./js/modules/estoque.js" defer></script>
 <script src="./js/modules/clientes.js" defer></script>
