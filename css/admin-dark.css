@@ -1,0 +1,111 @@
+/* GST Market — visual administrativo dark. O seletor do tema existente permanece ativo. */
+html[data-theme="dark"] body { background: #0b1220 !important; color: #e5edf7 !important; }
+html[data-theme="dark"] .navbar { background: #101a2b !important; border-bottom: 1px solid #26364b; }
+html[data-theme="dark"] .navbar-brand, html[data-theme="dark"] .navbar .nav-link { color: #e5edf7 !important; }
+html[data-theme="dark"] .subnav { background: #111c2d !important; border-color: #26364b !important; box-shadow: none; }
+html[data-theme="dark"] .subnav-link { color: #aab8ca; }
+html[data-theme="dark"] .subnav-link:hover, html[data-theme="dark"] .subnav-link.active { color: #49d8e9; background: rgba(53,212,232,.08); }
+html[data-theme="dark"] #breadcrumb { background: #0f1929 !important; border-color: #26364b !important; }
+html[data-theme="dark"] #breadcrumb .breadcrumb-item, html[data-theme="dark"] #breadcrumb a { color: #9aabc0; }
+html[data-theme="dark"] footer { background: #0f1929 !important; border-color: #26364b !important; }
+html[data-theme="dark"] .card, html[data-theme="dark"] .card-modern, html[data-theme="dark"] .metric-card,
+html[data-theme="dark"] .modal-content, html[data-theme="dark"] .dropdown-menu,
+html[data-theme="dark"] .list-group-item, html[data-theme="dark"] .table,
+html[data-theme="dark"] .form-control, html[data-theme="dark"] .form-select,
+html[data-theme="dark"] .input-group-text { background-color: #121e30 !important; color: #e5edf7 !important; border-color: #293b52 !important; }
+html[data-theme="dark"] .text-muted, html[data-theme="dark"] .small-muted { color: #91a2b8 !important; }
+html[data-theme="dark"] .dropdown-item { color: #d5dfeb; }
+html[data-theme="dark"] .dropdown-item:hover { background: #1c2b40; color: #49d8e9; }
+html[data-theme="dark"] .btn-outline-primary { color: #54d8e8; border-color: #287d8b; }
+html[data-theme="dark"] .btn-outline-primary:hover { background: #17404b; color: #e7fbff; }
+html[data-theme="dark"] .table { --bs-table-bg: #121e30; --bs-table-color: #e5edf7; --bs-table-border-color: #293b52; }
+html[data-theme="dark"] .form-control::placeholder { color: #74869e; }
+html[data-theme="dark"] .gst-admin-dashboard { color: #e5edf7; }
+.gst-admin-dashboard { display: flex; flex-direction: column; gap: 22px; color: #e5edf7; }
+.gst-dashboard-header { display: flex; justify-content: space-between; align-items: flex-end; gap: 18px; }
+.gst-dashboard-header h1 { margin: 5px 0 7px; font-size: clamp(1.7rem, 3vw, 2.35rem); font-weight: 750; letter-spacing: -.045em; color: inherit; }
+.gst-dashboard-header p { margin: 0; color: #8fa1b8; font-size: .9rem; }
+.gst-eyebrow { color: #55d5e5; font-size: .67rem; font-weight: 800; letter-spacing: .14em; }
+.gst-header-dot { display: inline-block; width: 5px; height: 5px; margin: 0 7px 2px; border-radius: 50%; background: #38cfa4; }
+.gst-header-actions { display: flex; gap: 9px; }
+.gst-btn { border: 1px solid #2b4058; border-radius: 10px; padding: 10px 14px; font-size: .83rem; font-weight: 650; display: inline-flex; gap: 8px; align-items: center; justify-content: center; transition: .18s ease; }
+.gst-btn-quiet { color: #c1cedd; background: #142238; }
+.gst-btn-quiet:hover { border-color: #3f7181; color: #fff; background: #1a3049; }
+.gst-btn-primary { color: #07151d; background: #43d1e2; border-color: #43d1e2; }
+.gst-btn-primary:hover { background: #75e4ee; }
+.gst-btn-wide { width: 100%; margin-top: 14px; }
+.gst-kpi-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 14px; }
+.gst-kpi-card, .gst-panel { background: linear-gradient(145deg,#142238,#101b2c); border: 1px solid #263a53; border-radius: 15px; box-shadow: 0 12px 28px rgba(0,0,0,.13); }
+.gst-kpi-card { padding: 18px 19px; min-width: 0; }
+.gst-kpi-top { display: flex; align-items: center; gap: 10px; }
+.gst-kpi-icon { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; font-size: 1rem; }
+.gst-tone-cyan { color: #50d8e7; background: rgba(53,212,232,.12); }
+.gst-tone-green { color: #43d7a8; background: rgba(67,215,168,.12); }
+.gst-tone-violet { color: #b7a0ff; background: rgba(183,160,255,.12); }
+.gst-tone-amber { color: #ffc56b; background: rgba(255,197,107,.12); }
+.gst-kpi-label { color: #9aabc0; font-size: .78rem; font-weight: 600; }
+.gst-kpi-value { margin-top: 15px; font-size: clamp(1.35rem,2.2vw,1.9rem); font-weight: 760; letter-spacing: -.04em; color: #f3f7fc; overflow-wrap: anywhere; }
+.gst-kpi-detail { margin-top: 5px; color: #8193aa; font-size: .73rem; }
+.gst-dashboard-grid { display: grid; grid-template-columns: minmax(0,1.8fr) minmax(260px,1fr); gap: 14px; }
+.gst-lower-grid { display: grid; grid-template-columns: 1.1fr 1fr 1fr; gap: 14px; }
+.gst-panel { padding: 19px; min-width: 0; }
+.gst-panel-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 17px; }
+.gst-panel-heading h2 { margin: 5px 0 4px; color: #edf4fc; font-size: 1.02rem; font-weight: 700; letter-spacing: -.02em; }
+.gst-panel-heading p { margin: 0; color: #8294ab; font-size: .76rem; }
+.gst-period-switch { display: flex; gap: 3px; padding: 3px; border: 1px solid #2a3d55; background: #0d1929; border-radius: 9px; flex-shrink: 0; }
+.gst-period-switch button { border: 0; border-radius: 6px; padding: 6px 9px; color: #8ea1b9; background: transparent; font-size: .7rem; font-weight: 750; }
+.gst-period-switch button.active { color: #071a22; background: #4bd3e3; }
+.gst-chart-wrap { height: 275px; position: relative; }
+.gst-status-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 0; border-bottom: 1px solid #263950; }
+.gst-status-label { color: #b6c4d5; font-size: .8rem; display: flex; align-items: center; gap: 9px; }
+.gst-status-label i { color: #53cfe0; }
+.gst-status-pill { font-size: .68rem; font-weight: 750; border-radius: 99px; padding: 5px 9px; white-space: nowrap; }
+.gst-status-pill.is-ok { color: #5ce0b5; background: rgba(67,215,168,.12); }
+.gst-status-pill.is-warning, .gst-status-pill.is-checking { color: #ffd084; background: rgba(255,197,107,.12); }
+.gst-status-pill.is-danger { color: #ff929b; background: rgba(255,107,120,.12); }
+.gst-health-note { color: #8092aa; font-size: .72rem; line-height: 1.55; margin-top: 14px; }
+.gst-text-link { border: 0; background: transparent; color: #52d3e4; font-size: .75rem; font-weight: 650; white-space: nowrap; }
+.gst-count-badge { color: #ffc56b; background: rgba(255,197,107,.12); border-radius: 99px; padding: 4px 9px; font-size: .75rem; font-weight: 800; }
+.gst-data-list { display: flex; flex-direction: column; }
+.gst-data-row { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid #263950; min-width: 0; }
+.gst-data-row:last-child { border-bottom: 0; }
+.gst-rank, .gst-avatar { width: 29px; height: 29px; display: grid; place-items: center; flex-shrink: 0; border-radius: 9px; color: #5bd9e8; background: rgba(53,212,232,.1); font-size: .72rem; font-weight: 800; }
+.gst-avatar { color: #b9a7ff; background: rgba(183,160,255,.13); border-radius: 50%; }
+.gst-data-main { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.gst-data-main strong { color: #e4edf7; font-size: .78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gst-data-main small { color: #8193aa; font-size: .68rem; }
+.gst-data-value { color: #c2d0e0; font-size: .75rem; white-space: nowrap; }
+.gst-alert-list { display: flex; flex-direction: column; gap: 8px; }
+.gst-alert-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 10px; border: 1px solid #4c412c; border-radius: 9px; background: rgba(255,197,107,.055); }
+.gst-alert-row.is-critical { border-color: #633b45; background: rgba(255,107,120,.06); }
+.gst-alert-row span { display: flex; flex-direction: column; min-width: 0; }
+.gst-alert-row strong { color: #e5edf7; font-size: .74rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gst-alert-row small { color: #8d9eb2; font-size: .67rem; }
+.gst-alert-row b { color: #ffc56b; font-size: .72rem; white-space: nowrap; }
+.gst-alert-row.is-critical b { color: #ff929b; }
+.gst-empty-state { min-height: 100px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: #8193aa; font-size: .75rem; text-align: center; }
+.gst-empty-state i { color: #5c728e; font-size: 1.5rem; }
+.gst-empty-success i { color: #48d5a7; }
+.gst-dashboard-foot { display: flex; justify-content: space-between; gap: 12px; color: #72859d; font-size: .68rem; }
+.gst-dashboard-foot i { color: #48d5a7; margin-right: 5px; }
+@media (max-width: 1100px) { .gst-kpi-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } .gst-lower-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } .gst-lower-grid > :last-child { grid-column: 1 / -1; } }
+@media (max-width: 760px) { .gst-dashboard-header { align-items: flex-start; flex-direction: column; } .gst-header-actions { width: 100%; } .gst-header-actions .gst-btn { flex: 1; } .gst-dashboard-grid, .gst-lower-grid { grid-template-columns: 1fr; } .gst-lower-grid > :last-child { grid-column: auto; } .gst-panel { padding: 15px; } .gst-chart-wrap { height: 235px; } .gst-kpi-card { padding: 14px; } .gst-kpi-value { font-size: 1.35rem; } .gst-dashboard-foot { flex-direction: column; } }
+@media (max-width: 420px) { .gst-kpi-grid { gap: 9px; } .gst-kpi-card { padding: 12px; } .gst-kpi-label { font-size: .68rem; } .gst-kpi-detail { font-size: .65rem; } .gst-panel-heading { flex-direction: column; } }
+
+html[data-theme="dark"] .bg-white, html[data-theme="dark"] .bg-light { background-color: #101b2c !important; }
+html[data-theme="dark"] .text-dark { color: #dbe6f2 !important; }
+html[data-theme="dark"] .alert { border-color: #344a63 !important; }
+html[data-theme="dark"] .alert-warning { color: #f8d99c !important; background: #352b1d !important; }
+html[data-theme="dark"] .alert-danger { color: #ffc0c4 !important; background: #351f2a !important; }
+html[data-theme="dark"] .alert-success { color: #a2ead0 !important; background: #17352f !important; }
+html[data-theme="dark"] .alert-info { color: #b7e8f1 !important; background: #17313d !important; }
+html[data-theme="dark"] .card-header, html[data-theme="dark"] .card-footer,
+html[data-theme="dark"] .modal-header, html[data-theme="dark"] .modal-footer { background: #101b2c !important; border-color: #293b52 !important; color: #e5edf7 !important; }
+html[data-theme="dark"] .table > :not(caption) > * > * { background-color: #121e30; color: #dbe6f2; border-color: #293b52; }
+html[data-theme="dark"] .table-hover > tbody > tr:hover > * { background-color: #1b2a40; color: #fff; }
+html[data-theme="dark"] .form-check-input { background-color: #1b2b41; border-color: #526780; }
+html[data-theme="dark"] .form-check-input:checked { background-color: #20a8bb; border-color: #20a8bb; }
+html[data-theme="dark"] .btn-close { filter: invert(1) grayscale(100%) brightness(200%); }
+html[data-theme="dark"] .price-survey-tabs { border-color: #2b4058; }
+html[data-theme="dark"] .price-survey-tabs button { color: #a9b8ca; }
+html[data-theme="dark"] .price-survey-tabs button.active { color: #54d8e8; background: rgba(53,212,232,.09); }
