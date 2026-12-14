@@ -36,7 +36,7 @@ window.dashboard = (function () {
 
   function isValidSale(sale) {
     var status = String((sale && (sale.status || sale.status_pagamento || sale.paymentStatus)) || '').toLowerCase();
-    return !['cancelled', 'canceled', 'cancelado', 'estornado', 'refunded', 'rejected', 'recusado'].includes(status);
+    return !['cancelled', 'canceled', 'cancelado', 'estornado', 'refunded', 'rejected', 'recusado', 'pending', 'pendente', 'aguardando', 'processing', 'em_processamento', 'aberta', 'open'].includes(status);
   }
 
   function saleTotal(sale) {
