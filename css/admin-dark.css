@@ -91,3 +91,21 @@ html[data-theme="dark"] .gst-admin-dashboard { color: #e5edf7; }
 @media (max-width: 1100px) { .gst-kpi-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } .gst-lower-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } .gst-lower-grid > :last-child { grid-column: 1 / -1; } }
 @media (max-width: 760px) { .gst-dashboard-header { align-items: flex-start; flex-direction: column; } .gst-header-actions { width: 100%; } .gst-header-actions .gst-btn { flex: 1; } .gst-dashboard-grid, .gst-lower-grid { grid-template-columns: 1fr; } .gst-lower-grid > :last-child { grid-column: auto; } .gst-panel { padding: 15px; } .gst-chart-wrap { height: 235px; } .gst-kpi-card { padding: 14px; } .gst-kpi-value { font-size: 1.35rem; } .gst-dashboard-foot { flex-direction: column; } }
 @media (max-width: 420px) { .gst-kpi-grid { gap: 9px; } .gst-kpi-card { padding: 12px; } .gst-kpi-label { font-size: .68rem; } .gst-kpi-detail { font-size: .65rem; } .gst-panel-heading { flex-direction: column; } }
+
+html[data-theme="dark"] .bg-white, html[data-theme="dark"] .bg-light { background-color: #101b2c !important; }
+html[data-theme="dark"] .text-dark { color: #dbe6f2 !important; }
+html[data-theme="dark"] .alert { border-color: #344a63 !important; }
+html[data-theme="dark"] .alert-warning { color: #f8d99c !important; background: #352b1d !important; }
+html[data-theme="dark"] .alert-danger { color: #ffc0c4 !important; background: #351f2a !important; }
+html[data-theme="dark"] .alert-success { color: #a2ead0 !important; background: #17352f !important; }
+html[data-theme="dark"] .alert-info { color: #b7e8f1 !important; background: #17313d !important; }
+html[data-theme="dark"] .card-header, html[data-theme="dark"] .card-footer,
+html[data-theme="dark"] .modal-header, html[data-theme="dark"] .modal-footer { background: #101b2c !important; border-color: #293b52 !important; color: #e5edf7 !important; }
+html[data-theme="dark"] .table > :not(caption) > * > * { background-color: #121e30; color: #dbe6f2; border-color: #293b52; }
+html[data-theme="dark"] .table-hover > tbody > tr:hover > * { background-color: #1b2a40; color: #fff; }
+html[data-theme="dark"] .form-check-input { background-color: #1b2b41; border-color: #526780; }
+html[data-theme="dark"] .form-check-input:checked { background-color: #20a8bb; border-color: #20a8bb; }
+html[data-theme="dark"] .btn-close { filter: invert(1) grayscale(100%) brightness(200%); }
+html[data-theme="dark"] .price-survey-tabs { border-color: #2b4058; }
+html[data-theme="dark"] .price-survey-tabs button { color: #a9b8ca; }
+html[data-theme="dark"] .price-survey-tabs button.active { color: #54d8e8; background: rgba(53,212,232,.09); }
