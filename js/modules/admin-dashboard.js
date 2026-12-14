@@ -28,7 +28,7 @@ window.dashboard = (function () {
   }
 
   function dateOf(sale) {
-    var raw = sale && (sale.date || sale.sold_at || sale.created_at || sale.createdAt || sale.data);
+    var raw = sale && (sale.date || sale.sold_at || sale.soldAt || sale.created_at || sale.createdAt || sale.data);
     if (!raw) return null;
     var date = new Date(raw);
     return Number.isNaN(date.getTime()) ? null : date;
