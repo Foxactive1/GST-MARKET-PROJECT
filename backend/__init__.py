@@ -796,7 +796,7 @@ def create_app(test_config=None):
             "price": float(item.price),
             "store": item.source or "—",
             "date": item.observed_at.isoformat(),
-            "productId": item.product_id,
+            "productId": item.product_id or raw.get("productId") or raw.get("product_id"),
             "source": item.source,
             "observedCity": getattr(item, "observed_city", None),
             "sourceType": getattr(item, "source_type", None),
