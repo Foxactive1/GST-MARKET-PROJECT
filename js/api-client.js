@@ -1530,6 +1530,22 @@ window.gstApi = (function () {
   // dirty se nenhuma edição mais nova tiver entrado durante o
   // envio; havendo edição mais nova, ela passa a usar a versão
   // recém-confirmada como base e continua pendente.
+  function notifySnapshotSynced(confirmedVersion, generation) {
+    // O snapshot só é considerado confirmado depois do ACK transacional
+    // do backend. O ledger usa este evento para liberar a fila dependente.
+    try {
+      window.dispatchEvent(new CustomEvent('gst:snapshot-synced', {
+        detail: {
+          version: confirmedVersion,
+          generation,
+          dirty: storageGet(window.localStorage, DIRTY_KEY) === '1'
+        }
+      }));
+    } catch (error) {
+      console.warn('[GST API] Não foi possível notificar o ACK do snapshot:', error);
+    }
+  }
+
   function applyConfirmedVersion(confirmedVersion, generation) {
     persistConfirmedVersion(confirmedVersion);
 
@@ -1723,6 +1739,7 @@ window.gstApi = (function () {
             pendingSections
           }
         );
+        notifySnapshotSynced(result.version, generation);
 
         return true;
 
@@ -1762,6 +1779,7 @@ window.gstApi = (function () {
               '(resposta anterior perdida). Versão adotada:',
               error.version
             );
+            notifySnapshotSynced(error.version, generation);
 
             return true;
           }
