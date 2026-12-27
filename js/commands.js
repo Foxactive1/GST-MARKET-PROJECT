@@ -112,6 +112,15 @@ action:()=>window.app?.switchView("price-monitor")
 },
 
 {
+id:"nav-price-survey",
+label:"Ir para Coleta de Campo",
+icon:"bi-geo-alt",
+category:"Navegação",
+shortcut:"Ctrl+S",
+action:()=>window.app?.switchView("price-survey")
+},
+
+{
 id:"theme-toggle",
 label:"Alternar Tema",
 icon:"bi-moon-stars",

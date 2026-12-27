@@ -32,7 +32,7 @@
 // CONFIGURAÇÃO
 // ============================================================================
 
-const CACHE_VERSION = 'v1.0.14'; // Tela Loja (gerenciar nome da loja) + login tolerante a acentos
+const CACHE_VERSION = 'v1.0.15'; // Coleta de Campo no menu Gestão (mobile/desktop/paleta)
 
 const CACHE_PREFIX = 'gst-';
 
