@@ -8,7 +8,7 @@
 
 **Sistema completo de gestão para supermercados com PDV, controle de estoque, programa de fidelidade e relatórios em tempo real.**
 
-[Demo](https://gst-market-project.vercel.app/) · [Código-fonte](https://github.com/Foxactive1/GST-MARKET-PROJECT) · [Issues](https://github.com/Foxactive1/GST-MARKET-PROJECT/issues)
+[Aplicação](https://gst-market-project.vercel.app/) · [Código-fonte](https://github.com/Foxactive1/GST-MARKET-PROJECT) · [Issues](https://github.com/Foxactive1/GST-MARKET-PROJECT/issues)
 
 </div>
 
@@ -114,7 +114,7 @@
 ## 🎬 Demo
 
 ### 🔗 Demo Online
-Acesse a demo: [https://gst-market-project.vercel.app/](https://supermercado-pro-demo.netlify.app)
+Acesse a aplicação: [https://gst-market-project.vercel.app/](https://gst-market-project.vercel.app/)
 
 ---
 
@@ -153,6 +153,12 @@ A Inteligência de Preços combina pesquisa de mercado, histórico de cotações
 O cálculo respeita um piso de margem bruta. Para custo de R$ 100,00 e margem-alvo de 20%, por exemplo, o preço mínimo é R$ 125,00. Quando há preços concorrentes válidos, o sistema considera uma referência R$ 0,05 abaixo do menor preço encontrado, sem recomendar valor inferior ao piso de margem.
 
 A funcionalidade administrativa exige autenticação JWT e restringe as operações à loja associada ao usuário. Consulte os endpoints, parâmetros e exemplos no [guia da API](./backend/README.md#inteligência-de-preços).
+
+## Status técnico e sincronização
+
+O projeto já possui autenticação JWT, gestão de usuários por loja, sincronização relacional por `PUT /api/sync/snapshot`, controle otimista de versão, histórico de snapshots e tombstones para propagar exclusões. A leitura de estado legado permanece em `GET /api/state`; a escrita antiga `PUT /api/state` retorna HTTP 410 e não deve ser usada por integrações.
+
+A interface mantém cache local para operação offline. Isso não significa que todos os eventos operacionais já sejam persistidos remotamente: **movimentações de estoque ainda exigem evolução para gravação transacional/auditoria no backend**. Consulte [o plano de prontidão para produção](./docs/PRODUCTION-READINESS.md) antes de publicar mudanças com migrações.
 
 ## Backend API com Neon
 
@@ -432,7 +438,7 @@ Contribuições são sempre bem-vindas! Veja como você pode ajudar:
 
 ### Reportar Bugs
 
-Encontrou um bug? [Abra uma issue](https://github.com/Foxactive1/supermercado-pro/issues/new?template=bug_report.md)
+Encontrou um bug? [Abra uma issue](https://github.com/Foxactive1/GST-MARKET-PROJECT/issues/new?template=bug_report.md)
 
 ### Solicitar Features
 
@@ -521,7 +527,7 @@ Este projeto não seria possível sem:
 
 ## 🌟 Star History
 
-[![Star History Chart](https://api.star-history.com/svg?repos=Foxactive1/supermercado-pro&type=Date)](https://star-history.com/#Foxactive1/supermercado-pro&Date)
+[![Star History Chart](https://api.star-history.com/svg?repos=Foxactive1/supermercado-pro&type=Date)](https://star-history.com/#Foxactive1/GST-MARKET-PROJECT&Date)
 
 ---
 
