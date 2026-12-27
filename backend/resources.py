@@ -499,3 +499,171 @@ def delete_supplier(sid):
     if err: return err
     return _delete_with_tombstone(user, "supplier", Supplier, sid,
                                   "Fornecedor")
+
+# ---------------------------------------------------------------------------
+# STOCK MOVEMENTS — append-only audit ledger
+# ---------------------------------------------------------------------------
+_STOCK_MOVEMENT_TYPES = {"entrada", "saida", "ajuste", "devolucao", "perda"}
+
+
+def _serialize_stock_movement(movement):
+    raw = movement.raw_data if isinstance(movement.raw_data, dict) else {}
+    return {
+        "id": movement.id,
+        "productId": raw.get("product_external_id"),
+        "product_id": movement.product_id,
+        "type": movement.movement_type,
+        "quantity": float(movement.quantity),
+        "unitCost": float(movement.unit_cost) if movement.unit_cost is not None else None,
+        "reason": movement.reason,
+        "reference": movement.reference,
+        "date": movement.occurred_at.isoformat() if movement.occurred_at else None,
+        "userId": movement.user_id,
+        "oldStock": raw.get("old_stock"),
+        "newStock": raw.get("new_stock"),
+    }
+
+
+@resources.post("/stock-movements")
+@jwt_required()
+def create_stock_movement():
+    """Append an idempotent audit event; stock balance is changed elsewhere."""
+    user = _current_user()
+    if not user:
+        return jsonify(error="Sessão inválida."), 401
+
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(error="Corpo JSON inválido."), 400
+
+    movement_id = str(body.get("id") or "").strip()
+    product_external_id = str(body.get("productId") or "").strip()
+    movement_type = str(body.get("type") or "").strip().lower()
+    if not movement_id or len(movement_id) > 100:
+        return jsonify(error="Identificador da movimentação inválido."), 400
+    if not product_external_id or len(product_external_id) > 100:
+        return jsonify(error="Produto obrigatório ou identificador inválido."), 400
+    if movement_type not in _STOCK_MOVEMENT_TYPES:
+        return jsonify(error="Tipo de movimentação inválido."), 400
+
+    try:
+        quantity = Decimal(str(body.get("quantity")))
+    except (InvalidOperation, TypeError, ValueError):
+        return jsonify(error="Quantidade inválida."), 400
+    if not quantity.is_finite() or quantity <= 0 or quantity > Decimal("99999999999.999"):
+        return jsonify(error="Quantidade deve ser positiva e estar dentro do limite permitido."), 400
+    if quantity.as_tuple().exponent < -3:
+        return jsonify(error="Quantidade aceita no máximo três casas decimais."), 400
+
+    unit_cost = None
+    if body.get("unitCost") not in (None, ""):
+        try:
+            unit_cost = Decimal(str(body["unitCost"]))
+        except (InvalidOperation, TypeError, ValueError):
+            return jsonify(error="Custo unitário inválido."), 400
+        if not unit_cost.is_finite() or unit_cost < 0 or unit_cost > Decimal("999999999999.99"):
+            return jsonify(error="Custo unitário inválido."), 400
+
+    reason = str(body.get("reason") or "").strip() or None
+    reference = str(body.get("reference") or "").strip() or None
+    if reason and len(reason) > 160:
+        return jsonify(error="Motivo excede 160 caracteres."), 400
+    if reference and len(reference) > 100:
+        return jsonify(error="Referência excede 100 caracteres."), 400
+
+    occurred_at = datetime.now(timezone.utc)
+    if body.get("date"):
+        try:
+            occurred_at = datetime.fromisoformat(
+                str(body["date"]).replace("Z", "+00:00"))
+            if occurred_at.tzinfo is None:
+                occurred_at = occurred_at.replace(tzinfo=timezone.utc)
+            else:
+                occurred_at = occurred_at.astimezone(timezone.utc)
+        except (TypeError, ValueError):
+            return jsonify(error="Data da movimentação inválida."), 400
+
+    product = _find(Product, user.store_id, product_external_id)
+    if not product:
+        return jsonify(error="Produto não encontrado nesta loja."), 404
+
+    # The primary key is global. A repeated ID in the same tenant is an
+    # idempotent retry; the same ID owned by another tenant is a conflict.
+    existing = db.session.get(StockMovement, movement_id)
+    if existing:
+        if existing.store_id != user.store_id:
+            return jsonify(error="Identificador de movimentação já utilizado."), 409
+        return jsonify(item=_serialize_stock_movement(existing)), 200
+
+    raw_data = {
+        "product_external_id": product_external_id,
+        "product_name": str(body.get("productName") or product.nome)[:200],
+    }
+    for source, target in (("oldStock", "old_stock"), ("newStock", "new_stock")):
+        if source in body:
+            try:
+                value = Decimal(str(body[source]))
+                if not value.is_finite():
+                    raise InvalidOperation()
+                raw_data[target] = float(value)
+            except (InvalidOperation, TypeError, ValueError):
+                return jsonify(error=f"Campo {source} inválido."), 400
+
+    movement = StockMovement(
+        id=movement_id,
+        store_id=user.store_id,
+        product_id=product.id,
+        user_id=user.id,
+        movement_type=movement_type,
+        quantity=quantity,
+        unit_cost=unit_cost,
+        reason=reason,
+        reference=reference,
+        occurred_at=occurred_at,
+        raw_data=raw_data,
+    )
+    db.session.add(movement)
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        # A concurrent retry may have inserted the same id. Return it only
+        # when it belongs to this tenant; never disclose another tenant row.
+        existing = db.session.get(StockMovement, movement_id)
+        if existing and existing.store_id == user.store_id:
+            return jsonify(item=_serialize_stock_movement(existing)), 200
+        if existing:
+            return jsonify(error="Identificador de movimentação já utilizado."), 409
+        raise
+    return jsonify(item=_serialize_stock_movement(movement)), 201
+
+
+@resources.get("/stock-movements")
+@jwt_required()
+def list_stock_movements():
+    user = _current_user()
+    if not user:
+        return jsonify(error="Sessão inválida."), 401
+
+    query = StockMovement.query.filter_by(store_id=user.store_id)
+    product_external_id = request.args.get("product_id", "").strip()
+    if product_external_id:
+        product = _find(Product, user.store_id, product_external_id)
+        if not product:
+            return jsonify(items=[], total=0, limit=0, offset=0), 200
+        query = query.filter_by(product_id=product.id)
+
+    try:
+        limit = min(200, max(1, int(request.args.get("limit", 100))))
+        offset = max(0, int(request.args.get("offset", 0)))
+    except (TypeError, ValueError):
+        return jsonify(error="Paginação inválida."), 400
+
+    total = query.count()
+    items = (query.order_by(
+        StockMovement.occurred_at.desc(), StockMovement.id.desc())
+        .offset(offset).limit(limit).all())
+    return jsonify(
+        items=[_serialize_stock_movement(item) for item in items],
+        total=total, limit=limit, offset=offset,
+    )
