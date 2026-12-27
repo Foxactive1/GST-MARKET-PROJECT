@@ -108,6 +108,13 @@ def create_app(test_config=None):
         # o header é forjável por quem acessa o backend direto.
         TRUST_PROXY_HEADERS=os.getenv(
             "TRUST_PROXY_HEADERS", "").strip() in {"1", "true", "yes"},
+        # Módulo fiscal isolado: desligado por padrão e sem emissão ativa.
+        FISCAL_MODULE_ENABLED=os.getenv(
+            "FISCAL_MODULE_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"},
+        FISCAL_EMISSION_ENABLED=os.getenv(
+            "FISCAL_EMISSION_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"},
+        FISCAL_ENVIRONMENT=os.getenv("FISCAL_ENVIRONMENT", "homologation").strip().lower(),
+        FISCAL_PROVIDER=os.getenv("FISCAL_PROVIDER", "").strip().lower(),
     )
     if test_config:
         app.config.update(test_config)
@@ -122,6 +129,11 @@ def create_app(test_config=None):
     # backend -> resources -> backend.db durante o carregamento do pacote.
     from .resources import resources as resources_bp
     app.register_blueprint(resources_bp)
+    # O módulo fiscal só registra rotas quando explicitamente habilitado.
+    # Nenhuma migration, certificado ou integração externa é exigida desligado.
+    if app.config.get("FISCAL_MODULE_ENABLED", False):
+        from .fiscal import fiscal_bp
+        app.register_blueprint(fiscal_bp)
 
     raw_origins = os.getenv("CORS_ORIGINS", "")
     origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
