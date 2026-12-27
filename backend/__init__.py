@@ -149,7 +149,8 @@ def create_app(test_config=None):
     # -----------------------------------------------------------------------
     # Auth + usuários (MVP escopo (a), análise 2026-12-17)
     # -----------------------------------------------------------------------
-    from .users import (LoginRateLimiter, normalize_username,
+    from .users import (LoginRateLimiter, clean_store_name,
+                        normalize_store_name, normalize_username,
                         serialize_user, validate_password)
     login_limiter = LoginRateLimiter(
         max_attempts=app.config["LOGIN_RATE_LIMIT_MAX_ATTEMPTS"],
@@ -218,7 +219,8 @@ def create_app(test_config=None):
         """Login resolvendo a loja.
 
         ``username`` é único por loja. Campo opcional ``store``
-        (nome exato da loja ou store_id) desambigua quando o mesmo
+        (nome da loja, sem diferenciar caixa/acentos/espaços extras,
+        ou store_id) desambigua quando o mesmo
         username existe em mais de uma loja; sem ele, a senha
         desambigua e só há 409 STORE_REQUIRED se a mesma senha
         conferir em mais de uma loja. Erro de credencial é sempre o
@@ -234,7 +236,8 @@ def create_app(test_config=None):
         if not username or not password:
             return jsonify(error="Informe usuário e senha."), 400
 
-        user_key = f"user:{store_hint.lower()}:{username}"
+        user_key = (f"user:{normalize_store_name(store_hint)}"
+                    f":{username}")
         ip_key = f"ip:{_client_ip()}"
         retry_after = max(
             login_limiter.retry_after(user_key),
@@ -246,12 +249,24 @@ def create_app(test_config=None):
             return _rate_limited_response(retry_after)
 
         query = User.query.filter_by(username=username, active=True)
-        if store_hint:
-            query = query.join(Store, User.store_id == Store.id).filter(
-                db.or_(Store.id == store_hint,
-                       func.lower(Store.name) == store_hint.lower()))
         candidates = [u for u in query.all()
                       if u.role in ("admin", "operador")]
+        if store_hint:
+            # Comparação normalizada em Python (caixa/acentos/espaços):
+            # o nome gravado preserva acentos, mas digitar sem acento
+            # ou com espaço a mais não pode virar "usuário inválido".
+            # store_id continua exato. Loja inexistente só zera os
+            # candidatos e cai no mesmo 401 genérico.
+            hint_key = normalize_store_name(store_hint)
+            store_ids = {u.store_id for u in candidates}
+            stores = {store.id: store for store in Store.query.filter(
+                Store.id.in_(store_ids)).all()} if store_ids else {}
+            candidates = [
+                u for u in candidates
+                if u.store_id == store_hint
+                or normalize_store_name(
+                    stores[u.store_id].name
+                    if u.store_id in stores else "") == hint_key]
         if not candidates:
             check_password_hash(_dummy_password_hash, password)
             matches = []
@@ -2185,6 +2200,80 @@ def create_app(test_config=None):
         return user, None
 
     # -----------------------------------------------------------------------
+    # Loja atual — ver (qualquer perfil) e renomear (admin da loja)
+    # -----------------------------------------------------------------------
+    def _serialize_store(store):
+        return {
+            "id": store.id,
+            "name": store.name,
+            "city": store.city,
+            "created_at": store.created_at.isoformat()
+            if store.created_at else None,
+        }
+
+    @app.get("/api/store")
+    @jwt_required()
+    def get_current_store():
+        """Loja do usuário logado (escopo vem do JWT, nunca do cliente)."""
+        user = authenticated_user()
+        if not user:
+            return jsonify(error="Sessão inválida."), 401
+        store = db.session.get(Store, user.store_id)
+        if not store:
+            return jsonify(error="Loja não encontrada."), 404
+        return jsonify(store=_serialize_store(store)), 200
+
+    @app.patch("/api/store")
+    @jwt_required()
+    def update_current_store():
+        """Admin renomeia/edita a própria loja.
+
+        O nome é a chave que desambigua o login multi-loja, então
+        renomear para um nome que colida com outra loja na
+        comparação normalizada (caixa/acentos/espaços) é 409 —
+        duas lojas "Mercado São José"/"mercado sao jose" tornariam
+        o campo Loja ambíguo. Sem migration: a unicidade é validada
+        aqui, no mesmo critério do login.
+        """
+        admin, error = _admin_user_or_403()
+        if error:
+            return error
+        store = db.session.get(Store, admin.store_id)
+        if not store:
+            return jsonify(error="Loja não encontrada."), 404
+        body = request.get_json(silent=True) or {}
+        if "name" in body:
+            name = clean_store_name(body.get("name"))
+            if not name:
+                return jsonify(
+                    error="Informe o nome da loja."), 400
+            if len(name) > 160:
+                return jsonify(
+                    error="O nome da loja deve ter no máximo "
+                          "160 caracteres."), 400
+            name_key = normalize_store_name(name)
+            conflict = any(
+                normalize_store_name(other.name) == name_key
+                for other in Store.query.filter(
+                    Store.id != store.id).all())
+            if conflict:
+                return jsonify(
+                    error="Já existe outra loja com esse nome. "
+                          "Escolha um nome diferente para não "
+                          "confundir o login.",
+                    code="STORE_NAME_TAKEN"), 409
+            store.name = name
+        if "city" in body:
+            city = clean_store_name(body.get("city")) or None
+            if city and len(city) > 80:
+                return jsonify(
+                    error="A cidade deve ter no máximo "
+                          "80 caracteres."), 400
+            store.city = city
+        db.session.commit()
+        return jsonify(store=_serialize_store(store)), 200
+
+    # -----------------------------------------------------------------------
     # Gestão de usuários (MVP) — somente admin, restrita à própria loja
     # -----------------------------------------------------------------------
     def _target_user_or_404(admin, user_id):
@@ -2532,7 +2621,7 @@ def create_app(test_config=None):
     import click
 
     def _resolve_store_cli(store_hint):
-        """Loja por id ou nome exato (sem diferenciar maiúsculas).
+        """Loja por id ou nome (caixa/acentos/espaços ignorados).
 
         Sem dica: só resolve se houver exatamente uma loja — com
         mais de uma, lista as opções e exige --store (nunca cria na
@@ -2546,7 +2635,8 @@ def create_app(test_config=None):
             hint = store_hint.strip()
             matches = [s for s in stores
                        if s.id == hint
-                       or s.name.lower() == hint.lower()]
+                       or normalize_store_name(s.name)
+                       == normalize_store_name(hint)]
             if not matches:
                 raise SystemExit(
                     f"Loja não encontrada: {hint!r}. Lojas: "

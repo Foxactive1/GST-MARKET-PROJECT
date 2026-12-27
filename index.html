@@ -539,6 +539,15 @@ body {
               </a>
             </li>
 
+            <li>
+              <a class="dropdown-item"
+                 href="#"
+                 data-view="loja"
+                 onclick="window.app.switchView('loja'); closeMobileMenu(); return false;">
+                <i class="bi bi-shop me-2 text-primary"></i>Loja
+              </a>
+            </li>
+
             <li><hr class="dropdown-divider"></li>
 
             <li>
@@ -650,6 +659,13 @@ body {
     <i class="bi bi-people-fill"></i>Usuários
   </button>
 
+  <button class="subnav-link"
+          data-view="loja"
+          onclick="window.app.switchView('loja')"
+          title="Dados da Loja">
+    <i class="bi bi-shop"></i>Loja
+  </button>
+
   <div class="subnav-sep" aria-hidden="true"></div>
 
   <button class="subnav-link"
@@ -707,6 +723,7 @@ body {
   <div id="view-price-monitor" style="display:none"></div>
   <div id="view-price-survey" style="display:none"></div>
   <div id="view-usuarios"     style="display:none"></div>
+  <div id="view-loja"         style="display:none"></div>
 </main>
 
 <!-- ===================================================
@@ -766,6 +783,7 @@ body {
 <!-- App core -->
 <script src="./js/modules/pedidos.js" defer></script>
 <script src="./js/modules/users.js" defer></script>
+<script src="./js/modules/loja.js" defer></script>
 <script src="./js/app.js" defer></script>
 <script src="./js/commands.js" defer></script>
 <script src="./js/init.js" defer></script>

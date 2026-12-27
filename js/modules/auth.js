@@ -52,6 +52,17 @@ window.auth = (function() {
         } catch { /* sessão ilegível: próximo login resolve */ }
     }
 
+    function updateStoreName(storeName) {
+        // Renomeação da loja (tela Loja): sessão e loja lembrada
+        // neste aparelho passam a usar o nome novo no próximo login.
+        const user = getUser();
+        if (user && storeName) {
+            user.store_name = storeName;
+            updateStoredUser(user);
+        }
+        if (storeName) localStorage.setItem(LOGIN_STORE_KEY, storeName);
+    }
+
     async function login(username, password, rememberMe = false, store = '') {
         if (!window.gstApi?.isConfigured()) {
             throw new Error('API não configurada. Configure GST_API_BASE_URL para habilitar o acesso seguro.');
@@ -189,13 +200,14 @@ window.auth = (function() {
                         <div class="card-body p-4">
                             <form id="loginForm" novalidate>
                                 <div class="mb-3">
-                                    <label for="loginStore" class="form-label">Loja <span class="text-muted">(se o mesmo usuário existir em mais de uma loja)</span></label>
+                                    <label for="loginStore" class="form-label">Loja <span class="text-muted">(deixe em branco; preencha só se o sistema pedir)</span></label>
                                     <div class="input-group">
                                         <span class="input-group-text"><i class="bi bi-shop"></i></span>
                                         <input type="text" class="form-control" id="loginStore"
                                                placeholder="Nome da loja (opcional)" autocomplete="organization"
                                                value="${(localStorage.getItem(LOGIN_STORE_KEY) || '').replace(/"/g, '&quot;')}">
                                     </div>
+                                    <div class="form-text">Só é necessário quando o mesmo usuário e a mesma senha existem em mais de uma loja. Nesse caso, informe o nome da loja (acentos e maiúsculas não importam).</div>
                                 </div>
                                 <div class="mb-3">
                                     <label for="username" class="form-label">Usuário</label>
@@ -458,6 +470,7 @@ window.auth = (function() {
         renderLogin,
         renderChangePassword,
         openChangePassword,
-        changePassword
+        changePassword,
+        updateStoreName
     };
 })();
