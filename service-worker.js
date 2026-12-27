@@ -32,7 +32,7 @@
 // CONFIGURAÇÃO
 // ============================================================================
 
-const CACHE_VERSION = 'v1.0.12'; // Estoque/PDV: inativo fora da venda, cache e limiar zero
+const CACHE_VERSION = 'v1.0.13'; // Movimentações de estoque sincronizadas (PRs #21–#23) + pré-cache completo
 
 const CACHE_PREFIX = 'gst-';
 
@@ -73,9 +73,11 @@ const STATIC_ASSETS = [
   `${BASE}css/admin-dark.css`,
 
   // Núcleo JavaScript
+  `${BASE}js/storage.js`,
   `${BASE}js/idb-store.js`,
   `${BASE}js/app.js`,
   `${BASE}js/utils.js`,
+  `${BASE}js/utils-mask-patch.js`,
   `${BASE}js/state.js`,
   `${BASE}js/api-config.js`,
   `${BASE}js/api-client.js`,
@@ -86,6 +88,7 @@ const STATIC_ASSETS = [
   // Componentes
   `${BASE}js/modules/product-edit.js`,
   `${BASE}js/components/modals.js`,
+  `${BASE}js/components/pagination.js`,
 
   // Autenticação
   `${BASE}js/modules/auth.js`,
