@@ -20,9 +20,7 @@ def register_routes(blueprint):
         return jsonify(
             module="fiscal",
             enabled=True,
-            emission_enabled=bool(
-                current_app.config.get("FISCAL_EMISSION_ENABLED", False)
-            ) and False,
+            emission_enabled=False,
             environment=current_app.config.get(
                 "FISCAL_ENVIRONMENT", "homologation"
             ),
