@@ -43,9 +43,22 @@ jobs:
 
       - name: Check JavaScript syntax
         run: |
-          for file in js/app.js js/api-client.js js/modules/auth.js js/modules/price-intelligence.js service-worker.js; do
+          for file in \
+            js/app.js \
+            js/api-client.js \
+            js/modules/auth.js \
+            js/modules/price-intelligence.js \
+            js/modules/product-edit.js \
+            js/modules/estoque.js \
+            js/components/modals.js \
+            js/modules/admin-dashboard.js \
+            service-worker.js; do
             node --check "$file"
           done
+
+      - name: Run frontend logic harnesses
+        run: |
+          node tests-js/estoque-edit-harness.js
 
       - name: Validate JSON configuration
         run: |
