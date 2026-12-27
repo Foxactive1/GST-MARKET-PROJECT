@@ -10,8 +10,45 @@ window.utils = (function() {
     'use strict';
 
     // ----- Geração de IDs -----
-    function generateId() {
-        return 'id_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+    // UUID limitado a 36 chars (PKs do backend são String(36)):
+    // sem prefixo, UUID completo; com prefixo, prefixo truncado a
+    // 3 chars + '-' + 32 hex. (Arquivo legado, não carregado pelo
+    // index.html atual — mantido consistente para não reintroduzir
+    // o formato fraco se voltar a ser usado.)
+    function generateId(prefix) {
+        var hex = '';
+        try {
+            if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+                hex = crypto.randomUUID().replace(/-/g, '');
+            } else if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+                var bytes = new Uint8Array(16);
+                crypto.getRandomValues(bytes);
+                bytes[6] = (bytes[6] & 0x0f) | 0x40;
+                bytes[8] = (bytes[8] & 0x3f) | 0x80;
+                for (var i = 0; i < 16; i++) {
+                    hex += bytes[i].toString(16).padStart(2, '0');
+                }
+            }
+        } catch (e) {
+            hex = '';
+        }
+        if (!hex) {
+            for (var j = 0; j < 32; j++) {
+                hex += Math.floor(Math.random() * 16).toString(16);
+            }
+            hex = hex.substring(0, 12) + '4' + hex.substring(13, 16) +
+                (8 + Math.floor(Math.random() * 4)).toString(16) +
+                hex.substring(17);
+        }
+        var cleanPrefix = prefix
+            ? String(prefix).replace(/[^A-Za-z0-9]/g, '').slice(0, 3)
+            : '';
+        if (cleanPrefix) {
+            return cleanPrefix + '-' + hex;
+        }
+        return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' +
+            hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' +
+            hex.slice(20);
     }
 
     function generateFidelityCode() {

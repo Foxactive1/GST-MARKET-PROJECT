@@ -26,20 +26,49 @@
                SEÇÃO 1 — ID GENERATORS
             ========================================================== */
 
+            // ID de entidade com entropia de UUID, limitado a 36 caracteres:
+            // as PKs do backend são String(36), então prefixo + UUID completo
+            // estouraria a coluna. Sem prefixo: UUID completo (36 chars).
+            // Com prefixo: prefixo sanitizado truncado a 3 chars + '-' +
+            // 32 hex do UUID sem hífens (máx. 36 chars, ex.: 'ped-…').
+            // IDs antigos no formato 'prefixo_timestamp_rand' continuam
+            // válidos: nada no app interpreta o formato do ID.
             function generateId(prefix) {
-                prefix = prefix || 'id';
-                // usa crypto quando disponível para maior entropia
+                var hex = '';
                 try {
-                    if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-                        var arr = new Uint32Array(1);
-                        crypto.getRandomValues(arr);
-                        var rand = (arr[0] % 10000);
-                        return prefix + '_' + Date.now() + '_' + rand;
+                    if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+                        hex = crypto.randomUUID().replace(/-/g, '');
+                    } else if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+                        var bytes = new Uint8Array(16);
+                        crypto.getRandomValues(bytes);
+                        bytes[6] = (bytes[6] & 0x0f) | 0x40; // versão 4
+                        bytes[8] = (bytes[8] & 0x3f) | 0x80; // variante RFC 4122
+                        for (var i = 0; i < 16; i++) {
+                            hex += bytes[i].toString(16).padStart(2, '0');
+                        }
                     }
                 } catch (e) {
-                    // fallback silencioso
+                    hex = '';
                 }
-                return prefix + '_' + Date.now() + '_' + Math.floor(Math.random() * 9999);
+                if (!hex) {
+                    // Último recurso (sem Web Crypto): mesmo formato,
+                    // entropia menor — só ocorre fora de contexto seguro.
+                    for (var j = 0; j < 32; j++) {
+                        hex += Math.floor(Math.random() * 16).toString(16);
+                    }
+                    hex = hex.substring(0, 12) + '4' + hex.substring(13, 16) +
+                        (8 + Math.floor(Math.random() * 4)).toString(16) +
+                        hex.substring(17);
+                }
+                var cleanPrefix = prefix
+                    ? String(prefix).replace(/[^A-Za-z0-9]/g, '').slice(0, 3)
+                    : '';
+                if (cleanPrefix) {
+                    return cleanPrefix + '-' + hex;
+                }
+                return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' +
+                    hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' +
+                    hex.slice(20);
             }
 
             function generateCode(length) {

@@ -28,7 +28,9 @@ relatorios: ['admin'],
 
 'price-monitor': ['admin'],
 
-'price-survey': ['admin']
+'price-survey': ['admin'],
+
+usuarios: ['admin']
 
 };
 
@@ -58,6 +60,8 @@ pedidos: () => window.pedidos,
 'price-monitor': () => window.priceIntelligence,
 
 'price-survey': () => window.priceSurvey,
+
+usuarios: () => window.users,
 
 login: () => window.auth || null
 
@@ -116,6 +120,11 @@ async function bootApplication(){
   // A restauração do estado é responsabilidade de auth.restoreSession()/login().
 
   const user = window.auth.getUser();
+  if (window.auth.mustChangePassword?.()) {
+    // Senha temporária: a view de login renderiza a troca obrigatória.
+    switchView('login');
+    return;
+  }
   const defaultView = user.role === 'admin' ? 'dashboard' : 'pdv';
   switchView(defaultView);
 }
@@ -182,6 +191,13 @@ VERIFICA AUTENTICAÇÃO
 */
 
 if(window.auth && !window.auth.isAuthenticated() && view !== 'login'){
+
+view = 'login';
+
+}
+
+/* Senha temporária: só a tela de troca obrigatória (view login). */
+if(window.auth?.mustChangePassword?.() && view !== 'login'){
 
 view = 'login';
 
@@ -338,6 +354,8 @@ pedidos:'Pedidos de Compra',
 
 'price-survey':'Coleta de Preços',
 
+usuarios:'Usuários',
+
 login:'Login'
 
 };
@@ -388,6 +406,9 @@ allowed ? '' : 'none';
 
 
 manageLogoutButton(isAuth);
+
+const changePasswordBtn = document.getElementById('changePasswordBtn');
+if (changePasswordBtn) changePasswordBtn.style.display = isAuth ? '' : 'none';
 
 updateBreadcrumb();
 
@@ -468,7 +489,9 @@ pedidos:'Pedidos de Compra',
 
 'price-monitor':'Inteligência de Preços',
 
-'price-survey':'Coleta de Preços'
+'price-survey':'Coleta de Preços',
+
+usuarios:'Usuários'
 
 };
 

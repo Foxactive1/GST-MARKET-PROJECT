@@ -297,8 +297,46 @@ window.state = (function() {
     // GERADORES DE ID
     // =========================================================================
 
-    function generateId() {
-        return window.utils?.generateId?.() || 'id_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+    function generateId(prefix) {
+        if (window.utils?.generateId) {
+            return window.utils.generateId(prefix);
+        }
+        // Fallback sem utils.js: mesmo formato do generateId principal
+        // (UUID, máx. 36 chars — PKs do backend são String(36);
+        // com prefixo, prefixo truncado a 3 chars + '-' + 32 hex).
+        var hex = '';
+        try {
+            if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+                hex = crypto.randomUUID().replace(/-/g, '');
+            } else if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+                var bytes = new Uint8Array(16);
+                crypto.getRandomValues(bytes);
+                bytes[6] = (bytes[6] & 0x0f) | 0x40;
+                bytes[8] = (bytes[8] & 0x3f) | 0x80;
+                for (var i = 0; i < 16; i++) {
+                    hex += bytes[i].toString(16).padStart(2, '0');
+                }
+            }
+        } catch (e) {
+            hex = '';
+        }
+        if (!hex) {
+            for (var j = 0; j < 32; j++) {
+                hex += Math.floor(Math.random() * 16).toString(16);
+            }
+            hex = hex.substring(0, 12) + '4' + hex.substring(13, 16) +
+                (8 + Math.floor(Math.random() * 4)).toString(16) +
+                hex.substring(17);
+        }
+        var cleanPrefix = prefix
+            ? String(prefix).replace(/[^A-Za-z0-9]/g, '').slice(0, 3)
+            : '';
+        if (cleanPrefix) {
+            return cleanPrefix + '-' + hex;
+        }
+        return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' +
+            hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' +
+            hex.slice(20);
     }
 
     function generateFidelityCode() {
@@ -371,6 +409,12 @@ window.state = (function() {
     }
 
     function deleteProduct(id) {
+        // Tombstone (Etapa 3): registra a exclusão na fila do
+        // api-client antes de remover, para propagar no sync e o
+        // registro não ressuscitar de outro dispositivo.
+        if (state.products.some(function(p) { return p.id === id; })) {
+            window.gstApi?.queueDeletion?.('product', id);
+        }
         state.products = state.products.filter(function(p) { return p.id !== id; });
         invalidateCache();
         persist();
@@ -404,6 +448,9 @@ window.state = (function() {
     }
 
     function deleteClient(id) {
+        if (state.clients.some(function(c) { return c.id === id; })) {
+            window.gstApi?.queueDeletion?.('client', id);
+        }
         state.clients = state.clients.filter(function(c) { return c.id !== id; });
         invalidateCache();
         persist();
@@ -435,6 +482,9 @@ window.state = (function() {
     }
 
     function deleteSupplier(id) {
+        if ((state.suppliers || []).some(function(s) { return s.id === id; })) {
+            window.gstApi?.queueDeletion?.('supplier', id);
+        }
         state.suppliers = state.suppliers.filter(function(s) { return s.id !== id; });
         invalidateCache();
         persist();
@@ -523,6 +573,9 @@ window.state = (function() {
 
     function deletePedido(id) {
         if (!Array.isArray(state.pedidos)) return;
+        if (state.pedidos.some(function(p) { return p.id === id; })) {
+            window.gstApi?.queueDeletion?.('purchase_order', id);
+        }
         state.pedidos = state.pedidos.filter(function(p) { return p.id !== id; });
         invalidateCache();
         persist();

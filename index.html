@@ -530,6 +530,15 @@ body {
               </a>
             </li>
 
+            <li>
+              <a class="dropdown-item"
+                 href="#"
+                 data-view="usuarios"
+                 onclick="window.app.switchView('usuarios'); closeMobileMenu(); return false;">
+                <i class="bi bi-people-fill me-2 text-primary"></i>Usuários
+              </a>
+            </li>
+
             <li><hr class="dropdown-divider"></li>
 
             <li>
@@ -561,6 +570,18 @@ body {
   </a>
 </li>
         <!-- fim dropdown mobile -->
+
+        <!-- Minha senha (todos os perfis, só logado) -->
+        <li class="nav-item">
+          <button class="nav-link btn btn-link"
+                  id="changePasswordBtn"
+                  style="display:none"
+                  onclick="window.auth.openChangePassword()"
+                  aria-label="Trocar minha senha"
+                  title="Minha senha">
+            <i class="bi bi-key"></i>
+          </button>
+        </li>
 
         <!-- Tema -->
         <li class="nav-item">
@@ -622,6 +643,13 @@ body {
     <i class="bi bi-star"></i>Fidelidade
   </button>
 
+  <button class="subnav-link"
+          data-view="usuarios"
+          onclick="window.app.switchView('usuarios')"
+          title="Gestão de Usuários">
+    <i class="bi bi-people-fill"></i>Usuários
+  </button>
+
   <div class="subnav-sep" aria-hidden="true"></div>
 
   <button class="subnav-link"
@@ -678,6 +706,7 @@ body {
   <div id="view-pedidos"      style="display:none"></div>
   <div id="view-price-monitor" style="display:none"></div>
   <div id="view-price-survey" style="display:none"></div>
+  <div id="view-usuarios"     style="display:none"></div>
 </main>
 
 <!-- ===================================================
@@ -733,6 +762,7 @@ body {
 
 <!-- App core -->
 <script src="./js/modules/pedidos.js" defer></script>
+<script src="./js/modules/users.js" defer></script>
 <script src="./js/app.js" defer></script>
 <script src="./js/commands.js" defer></script>
 <script src="./js/init.js" defer></script>

@@ -5,6 +5,14 @@ Todos os endpoints:
 - Filtram por store_id do usuário logado (isolamento multi-tenant)
 - Só aceitam escrita para admin (role='admin')
 - Retornam {items: [...]} para listas, {item: {...}} para item único
+
+Etapa 3: o ``id`` exposto é o ``external_id`` (id local do frontend,
+único por loja); a PK interna nunca vaza para o cliente. Leituras
+ignoram linhas soft-deletadas (``deleted_at``) e DELETE de
+produto/cliente/fornecedor grava tombstone (backend/tombstones.py),
+para o próximo snapshot de um dispositivo antigo não ressuscitar o
+registro. Categorias continuam com delete físico: são derivadas do
+texto do produto no snapshot e não têm id local sincronizado.
 """
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -16,6 +24,9 @@ from . import db
 from .models import (
     Category, Client, Inventory, Product, PurchaseOrder, PurchaseOrderItem,
     Sale, SaleItem, StockMovement, Supplier,
+)
+from .tombstones import (
+    apply_tombstone, current_state_version, find_by_external,
 )
 
 resources = Blueprint("resources", __name__, url_prefix="/api")
@@ -41,6 +52,29 @@ def _require_admin():
     return user, None
 
 
+def _external_id(row):
+    return row.external_id or row.id
+
+
+def _find(model, store_id, external_id, include_deleted=False):
+    return find_by_external(model, store_id, external_id,
+                            include_deleted=include_deleted)
+
+
+def _delete_with_tombstone(user, entity, model, external_id, label):
+    """DELETE = tombstone + soft-delete (idempotente)."""
+    row = _find(model, user.store_id, external_id, include_deleted=True)
+    if not row:
+        return jsonify(error=f"{label} não encontrado."), 404
+    already = row.deleted_at is not None
+    apply_tombstone(user.store_id, entity, _external_id(row),
+                    applied_version=current_state_version(user.store_id),
+                    origin="crud", user_id=user.id)
+    db.session.commit()
+    return jsonify(deleted=True, soft=True, tombstone=True,
+                   already_deleted=already)
+
+
 def _decimal_or_none(value):
     if value is None or value == "":
         return None
@@ -50,9 +84,16 @@ def _decimal_or_none(value):
         return None
 
 
-def _serialize_product(p):
+def _serialize_product(p, supplier_external_by_internal=None):
+    supplier_id = p.supplier_id
+    if supplier_id and supplier_external_by_internal is not None:
+        supplier_id = supplier_external_by_internal.get(
+            supplier_id, supplier_id)
+    elif supplier_id:
+        supplier = db.session.get(Supplier, supplier_id)
+        supplier_id = _external_id(supplier) if supplier else supplier_id
     return {
-        "id": p.id, "code": p.code, "nome": p.nome,
+        "id": _external_id(p), "code": p.code, "nome": p.nome,
         "category_id": p.category_id, "categoria": p.categoria,
         "unit": p.unit,
         "preco": float(p.preco or 0),
@@ -60,7 +101,7 @@ def _serialize_product(p):
         "qtd": float(p.qtd or 0),
         "min_stock": float(p.min_stock or 0),
         "max_stock": float(p.max_stock) if p.max_stock is not None else None,
-        "supplier_id": p.supplier_id,
+        "supplier_id": supplier_id,
         "expires_on": p.expires_on.isoformat() if p.expires_on else None,
         "sold": float(p.sold or 0),
         "active": p.active,
@@ -71,7 +112,7 @@ def _serialize_product(p):
 
 def _serialize_client(c):
     return {
-        "id": c.id, "nome": c.nome, "cpf": c.cpf,
+        "id": _external_id(c), "nome": c.nome, "cpf": c.cpf,
         "phone": c.phone, "email": c.email,
         "birth_date": c.birth_date.isoformat() if c.birth_date else None,
         "fidelity_code": c.fidelity_code,
@@ -84,7 +125,7 @@ def _serialize_client(c):
 
 def _serialize_supplier(s):
     return {
-        "id": s.id, "nome": s.nome, "cnpj": s.cnpj,
+        "id": _external_id(s), "nome": s.nome, "cnpj": s.cnpj,
         "phone": s.phone, "email": s.email,
         "address": s.address, "active": s.active,
         "created_at": s.created_at.isoformat() if s.created_at else None,
@@ -165,7 +206,8 @@ def list_products():
     user = _current_user()
     if not user:
         return jsonify(error="Sessão inválida."), 401
-    q = Product.query.filter_by(store_id=user.store_id)
+    q = Product.query.filter_by(store_id=user.store_id) \
+        .filter(Product.deleted_at.is_(None))
     search = request.args.get("search", "").strip()
     if search:
         like = f"%{search.lower()}%"
@@ -179,7 +221,12 @@ def list_products():
     except (TypeError, ValueError):
         limit = 500
     items = q.order_by(Product.nome).limit(limit).all()
-    return jsonify(items=[_serialize_product(p) for p in items])
+    supplier_map = {
+        row.id: _external_id(row)
+        for row in Supplier.query.filter_by(store_id=user.store_id).all()
+    }
+    return jsonify(items=[_serialize_product(p, supplier_map)
+                          for p in items])
 
 
 @resources.get("/products/<string:pid>")
@@ -188,13 +235,13 @@ def get_product(pid):
     user = _current_user()
     if not user:
         return jsonify(error="Sessão inválida."), 401
-    p = Product.query.filter_by(id=pid, store_id=user.store_id).first()
+    p = _find(Product, user.store_id, pid)
     if not p:
         return jsonify(error="Produto não encontrado."), 404
     return jsonify(item=_serialize_product(p))
 
 
-def _apply_product_body(product, body):
+def _apply_product_body(product, body, store_id=None):
     """Aplica campos do body ao product. Retorna (ok, mensagem)."""
     if "nome" in body:
         nome = str(body["nome"]).strip()
@@ -206,7 +253,11 @@ def _apply_product_body(product, body):
     if "categoria" in body:
         product.categoria = str(body["categoria"] or "").strip()[:120] or None
     if "category_id" in body:
-        product.category_id = str(body["category_id"] or "").strip() or None
+        category_id = str(body["category_id"] or "").strip() or None
+        if category_id and store_id and not Category.query.filter_by(
+                id=category_id, store_id=store_id).first():
+            return False, "Categoria não encontrada nesta loja."
+        product.category_id = category_id
     if "unit" in body:
         product.unit = str(body["unit"] or "UN").strip()[:20]
     if "preco" in body:
@@ -226,7 +277,14 @@ def _apply_product_body(product, body):
     if "max_stock" in body:
         product.max_stock = _decimal_or_none(body["max_stock"])
     if "supplier_id" in body:
-        product.supplier_id = str(body["supplier_id"] or "").strip() or None
+        supplier_external = str(body["supplier_id"] or "").strip() or None
+        if supplier_external and store_id:
+            supplier = _find(Supplier, store_id, supplier_external)
+            if not supplier:
+                return False, "Fornecedor não encontrado nesta loja."
+            product.supplier_id = supplier.id
+        else:
+            product.supplier_id = supplier_external
     if "active" in body:
         product.active = bool(body["active"])
     return True, None
@@ -239,14 +297,20 @@ def create_product():
     if err: return err
     body = request.get_json(silent=True) or {}
     p = Product(store_id=user.store_id, nome="")
-    ok, msg = _apply_product_body(p, body)
+    ok, msg = _apply_product_body(p, body, store_id=user.store_id)
     if not ok:
         return jsonify(error=msg), 400
     if not p.nome:
         return jsonify(error="Nome do produto obrigatório."), 400
-    if p.code and Product.query.filter_by(store_id=user.store_id, code=p.code).first():
+    if p.code and Product.query.filter_by(
+            store_id=user.store_id, code=p.code).filter(
+            Product.deleted_at.is_(None)).first():
         return jsonify(error="Já existe produto com esse código."), 409
     db.session.add(p)
+    db.session.flush()
+    # Criado pelo CRUD: external_id = id interno gerado, para o
+    # snapshot que adotar este id encontrar a mesma linha.
+    p.external_id = p.id
     db.session.commit()
     return jsonify(item=_serialize_product(p)), 201
 
@@ -256,13 +320,19 @@ def create_product():
 def update_product(pid):
     user, err = _require_admin()
     if err: return err
-    p = Product.query.filter_by(id=pid, store_id=user.store_id).first()
+    p = _find(Product, user.store_id, pid)
     if not p:
         return jsonify(error="Produto não encontrado."), 404
     body = request.get_json(silent=True) or {}
-    ok, msg = _apply_product_body(p, body)
+    ok, msg = _apply_product_body(p, body, store_id=user.store_id)
     if not ok:
         return jsonify(error=msg), 400
+    if p.code and Product.query.filter(
+            Product.store_id == user.store_id, Product.code == p.code,
+            Product.id != p.id,
+            Product.deleted_at.is_(None)).first():
+        db.session.rollback()
+        return jsonify(error="Já existe produto com esse código."), 409
     db.session.commit()
     return jsonify(item=_serialize_product(p))
 
@@ -272,13 +342,10 @@ def update_product(pid):
 def delete_product(pid):
     user, err = _require_admin()
     if err: return err
-    p = Product.query.filter_by(id=pid, store_id=user.store_id).first()
-    if not p:
-        return jsonify(error="Produto não encontrado."), 404
-    # Soft delete: preserva histórico de vendas
-    p.active = False
-    db.session.commit()
-    return jsonify(deleted=True, soft=True)
+    # Tombstone + soft-delete: preserva histórico de vendas e impede
+    # ressurreição pelo snapshot de outro dispositivo.
+    return _delete_with_tombstone(user, "product", Product, pid,
+                                  "Produto")
 
 
 # ---------------------------------------------------------------------------
@@ -290,7 +357,8 @@ def list_clients():
     user = _current_user()
     if not user:
         return jsonify(error="Sessão inválida."), 401
-    q = Client.query.filter_by(store_id=user.store_id)
+    q = Client.query.filter_by(store_id=user.store_id) \
+        .filter(Client.deleted_at.is_(None))
     search = request.args.get("search", "").strip()
     if search:
         like = f"%{search.lower()}%"
@@ -314,9 +382,13 @@ def create_client():
     c.cpf = str(body.get("cpf") or "").strip() or None
     c.phone = str(body.get("phone") or "").strip() or None
     c.email = str(body.get("email") or "").strip() or None
-    if c.cpf and Client.query.filter_by(store_id=user.store_id, cpf=c.cpf).first():
+    if c.cpf and Client.query.filter_by(
+            store_id=user.store_id, cpf=c.cpf).filter(
+            Client.deleted_at.is_(None)).first():
         return jsonify(error="CPF já cadastrado."), 409
     db.session.add(c)
+    db.session.flush()
+    c.external_id = c.id
     db.session.commit()
     return jsonify(item=_serialize_client(c)), 201
 
@@ -327,7 +399,7 @@ def update_client(cid):
     user = _current_user()
     if not user:
         return jsonify(error="Sessão inválida."), 401
-    c = Client.query.filter_by(id=cid, store_id=user.store_id).first()
+    c = _find(Client, user.store_id, cid)
     if not c:
         return jsonify(error="Cliente não encontrado."), 404
     body = request.get_json(silent=True) or {}
@@ -337,6 +409,11 @@ def update_client(cid):
     if "email" in body:  c.email = str(body["email"] or "").strip() or None
     if "cpf" in body:    c.cpf = str(body["cpf"] or "").strip() or None
     if "active" in body: c.active = bool(body["active"])
+    if c.cpf and Client.query.filter(
+            Client.store_id == user.store_id, Client.cpf == c.cpf,
+            Client.id != c.id, Client.deleted_at.is_(None)).first():
+        db.session.rollback()
+        return jsonify(error="CPF já cadastrado."), 409
     db.session.commit()
     return jsonify(item=_serialize_client(c))
 
@@ -346,12 +423,8 @@ def update_client(cid):
 def delete_client(cid):
     user, err = _require_admin()
     if err: return err
-    c = Client.query.filter_by(id=cid, store_id=user.store_id).first()
-    if not c:
-        return jsonify(error="Cliente não encontrado."), 404
-    c.active = False
-    db.session.commit()
-    return jsonify(deleted=True, soft=True)
+    return _delete_with_tombstone(user, "client", Client, cid,
+                                  "Cliente")
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +437,7 @@ def list_suppliers():
     if not user:
         return jsonify(error="Sessão inválida."), 401
     items = (Supplier.query.filter_by(store_id=user.store_id)
+             .filter(Supplier.deleted_at.is_(None))
              .order_by(Supplier.nome).all())
     return jsonify(items=[_serialize_supplier(s) for s in items])
 
@@ -382,9 +456,13 @@ def create_supplier():
     s.phone = str(body.get("phone") or "").strip() or None
     s.email = str(body.get("email") or "").strip() or None
     s.address = str(body.get("address") or "").strip() or None
-    if s.cnpj and Supplier.query.filter_by(store_id=user.store_id, cnpj=s.cnpj).first():
+    if s.cnpj and Supplier.query.filter_by(
+            store_id=user.store_id, cnpj=s.cnpj).filter(
+            Supplier.deleted_at.is_(None)).first():
         return jsonify(error="CNPJ já cadastrado."), 409
     db.session.add(s)
+    db.session.flush()
+    s.external_id = s.id
     db.session.commit()
     return jsonify(item=_serialize_supplier(s)), 201
 
@@ -394,7 +472,7 @@ def create_supplier():
 def update_supplier(sid):
     user, err = _require_admin()
     if err: return err
-    s = Supplier.query.filter_by(id=sid, store_id=user.store_id).first()
+    s = _find(Supplier, user.store_id, sid)
     if not s:
         return jsonify(error="Fornecedor não encontrado."), 404
     body = request.get_json(silent=True) or {}
@@ -404,6 +482,12 @@ def update_supplier(sid):
     if "cnpj" in body:    s.cnpj = str(body["cnpj"] or "").strip() or None
     if "address" in body: s.address = str(body["address"] or "").strip() or None
     if "active" in body:  s.active = bool(body["active"])
+    if s.cnpj and Supplier.query.filter(
+            Supplier.store_id == user.store_id, Supplier.cnpj == s.cnpj,
+            Supplier.id != s.id,
+            Supplier.deleted_at.is_(None)).first():
+        db.session.rollback()
+        return jsonify(error="CNPJ já cadastrado."), 409
     db.session.commit()
     return jsonify(item=_serialize_supplier(s))
 
@@ -413,9 +497,5 @@ def update_supplier(sid):
 def delete_supplier(sid):
     user, err = _require_admin()
     if err: return err
-    s = Supplier.query.filter_by(id=sid, store_id=user.store_id).first()
-    if not s:
-        return jsonify(error="Fornecedor não encontrado."), 404
-    s.active = False
-    db.session.commit()
-    return jsonify(deleted=True, soft=True)
+    return _delete_with_tombstone(user, "supplier", Supplier, sid,
+                                  "Fornecedor")
