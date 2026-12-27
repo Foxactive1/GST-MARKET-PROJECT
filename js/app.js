@@ -30,7 +30,9 @@ relatorios: ['admin'],
 
 'price-survey': ['admin'],
 
-usuarios: ['admin']
+usuarios: ['admin'],
+
+loja: ['admin','operador']
 
 };
 
@@ -62,6 +64,8 @@ pedidos: () => window.pedidos,
 'price-survey': () => window.priceSurvey,
 
 usuarios: () => window.users,
+
+loja: () => window.loja,
 
 login: () => window.auth || null
 
@@ -356,6 +360,8 @@ pedidos:'Pedidos de Compra',
 
 usuarios:'Usuários',
 
+loja:'Loja',
+
 login:'Login'
 
 };
@@ -491,7 +497,9 @@ pedidos:'Pedidos de Compra',
 
 'price-survey':'Coleta de Preços',
 
-usuarios:'Usuários'
+usuarios:'Usuários',
+
+loja:'Loja'
 
 };
 

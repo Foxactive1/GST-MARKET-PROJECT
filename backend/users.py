@@ -27,6 +27,7 @@ só depois da senha correta, sem vazar existência para quem erra.
 """
 import re
 import secrets
+import unicodedata
 import threading
 import time
 
@@ -45,6 +46,25 @@ _TEMP_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
 
 def normalize_username(value):
     return str(value or "").strip().lower()
+
+
+def clean_store_name(value):
+    """Nome da loja para exibição: trim + espaços internos colapsados."""
+    return " ".join(str(value or "").split())
+
+
+def normalize_store_name(value):
+    """Chave de comparação do nome da loja no login/renomeação.
+
+    Ignora caixa, acentos e espaços extras ("  MERCADO   São José "
+    casa com "Mercado Sao Jose"), para o campo Loja do login não
+    recusar quem digitou o nome certo de outro jeito. Não é usada
+    para exibição — o nome gravado preserva acentos e caixa.
+    """
+    decomposed = unicodedata.normalize(
+        "NFKD", clean_store_name(value).casefold())
+    return "".join(ch for ch in decomposed
+                   if not unicodedata.combining(ch))
 
 
 def validate_username(username):

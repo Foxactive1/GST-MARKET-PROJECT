@@ -39,10 +39,11 @@ O health check em `/api/health` confirma que a API consegue consultar o Neon. O 
 
 ## API
 
-- `POST /api/auth/login` — recebe `{ "username": "...", "password": "...", "store": "Nome da Loja (opcional)" }`; devolve JWT e usuário (com `must_change_password`/`last_login`). Mesmo username em mais de uma loja: a senha desambigua; mesma senha nas duas pede a loja (409 `STORE_REQUIRED`). Rate limit: 5 falhas/15 min por usuário+loja e 20 por IP, bloqueio de 15 min (429).
+- `POST /api/auth/login` — recebe `{ "username": "...", "password": "...", "store": "Nome da Loja (opcional)" }`; devolve JWT e usuário (com `must_change_password`/`last_login`). Mesmo username em mais de uma loja: a senha desambigua; mesma senha nas duas pede a loja (409 `STORE_REQUIRED`); o nome da loja é comparado sem diferenciar caixa, acentos nem espaços extras. Rate limit: 5 falhas/15 min por usuário+loja e 20 por IP, bloqueio de 15 min (429).
 - `GET /api/auth/me` — valida o token.
 - `POST /api/auth/change-password` — troca a própria senha (`current_password` + `new_password`, mínimo 12). Enquanto `must_change_password`, só esta rota e `/api/auth/me` respondem; as demais dão 403 `MUST_CHANGE_PASSWORD`.
 - `GET/POST /api/admin/users`, `PATCH /api/admin/users/<id>`, `POST /api/admin/users/<id>/reset-password` — gestão de usuários da própria loja (admin): criar/redefinir gera senha temporária mostrada uma vez, com troca obrigatória no primeiro login.
+- `GET /api/store`, `PATCH /api/store` — loja do usuário logado: qualquer perfil lê (id, nome, cidade); só admin da loja edita nome/cidade. Renomear para nome que colida com outra loja na comparação normalizada (caixa/acentos/espaços) é 409 `STORE_NAME_TAKEN`, para não quebrar a desambiguação do login. Tela **Loja** na PWA.
 - `GET /api/state` — leitura do snapshot remoto e sua versão; permanece disponível para bootstrap/compatibilidade.
 - `PUT /api/state` — **descontinuado (HTTP 410 Gone)**. Não use para escrita: a rota antiga gravava somente JSON e podia divergir das tabelas relacionais.
 - `PUT /api/sync/snapshot` — contrato oficial de escrita/sincronização. Exige JWT, aplica o snapshot nas tabelas relacionais em uma transação, usa controle otimista de versão, mantém o backup JSON e registra histórico versionado. Também processa `deletions` como tombstones/soft-delete e devolve `deletions_applied`, `deletions_rejected` e `tombstoned_skipped`.

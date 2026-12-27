@@ -32,7 +32,7 @@
 // CONFIGURAÇÃO
 // ============================================================================
 
-const CACHE_VERSION = 'v1.0.13'; // Movimentações de estoque sincronizadas (PRs #21–#23) + pré-cache completo
+const CACHE_VERSION = 'v1.0.14'; // Tela Loja (gerenciar nome da loja) + login tolerante a acentos
 
 const CACHE_PREFIX = 'gst-';
 
@@ -104,6 +104,7 @@ const STATIC_ASSETS = [
   `${BASE}js/modules/fidelidade.js`,
   `${BASE}js/modules/pedidos.js`,
   `${BASE}js/modules/users.js`,
+  `${BASE}js/modules/loja.js`,
   `${BASE}js/modules/price-intelligence.js`,
   `${BASE}js/modules/price-monitor.js`,
   `${BASE}js/modules/price-survey.js`,

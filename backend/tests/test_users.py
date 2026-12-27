@@ -136,6 +136,98 @@ class UsersTestCase(unittest.TestCase):
             self.assertEqual(response.get_json()["error"],
                              "Usuário ou senha inválidos.")
 
+    def test_login_store_hint_ignores_accents_case_and_spaces(self):
+        with self.app.app_context():
+            store_a = db.session.get(Store, self.store_a_id)
+            store_a.name = "Mercado São José"
+            admin_b = db.session.get(User, self.admin_b_id)
+            admin_b.password_hash = fast_hash(SENHA)
+            db.session.commit()
+        # Sem acento, caixa alta e espaços extras: mesmo nome.
+        response = self.login(
+            "admin", SENHA, store="  MERCADO   sao   jose ")
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["user"]["store_id"],
+                         self.store_a_id)
+        self.assertEqual(response.get_json()["user"]["store_name"],
+                         "Mercado São José")
+
+    # -- loja atual: ver e renomear -------------------------------------
+    def test_get_current_store_scoped_to_logged_user(self):
+        alfa = self.client.get("/api/store", headers=self.auth())
+        self.assertEqual(alfa.status_code, 200)
+        self.assertEqual(alfa.get_json()["store"]["id"],
+                         self.store_a_id)
+        self.assertEqual(alfa.get_json()["store"]["name"],
+                         "Mercado Alfa")
+        self.assertEqual(alfa.get_json()["store"]["city"], "Franca")
+        # Operador também vê a própria loja (somente leitura na UI).
+        operador = self.client.get(
+            "/api/store",
+            headers=self.auth("caixa1", SENHA))
+        self.assertEqual(operador.status_code, 200)
+        self.assertEqual(operador.get_json()["store"]["id"],
+                         self.store_a_id)
+        # Admin da outra loja só enxerga a dele, mesmo pedindo outra.
+        beta = self.client.get(
+            f"/api/store?id={self.store_a_id}",
+            headers=self.auth("admin", "outra-senha-456"))
+        self.assertEqual(beta.get_json()["store"]["id"],
+                         self.store_b_id)
+        self.assertEqual(
+            self.client.get("/api/store").status_code, 401)
+
+    def test_admin_renames_own_store_and_login_follows(self):
+        response = self.client.patch(
+            "/api/store", headers=self.auth(),
+            json={"name": "  Mercado   São José ", "city": " Franca "})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["store"]["name"],
+                         "Mercado São José")
+        # Login com o nome novo sem acento; nome antigo não entra.
+        self.assertEqual(
+            self.login("admin", SENHA,
+                       store="mercado sao jose").status_code, 200)
+        self.assertEqual(
+            self.login("admin", SENHA,
+                       store="Mercado Alfa").status_code, 401)
+        # A outra loja não foi tocada.
+        beta = self.client.get(
+            "/api/store",
+            headers=self.auth("admin", "outra-senha-456"))
+        self.assertEqual(beta.get_json()["store"]["name"],
+                         "Mercado Beta")
+
+    def test_operator_cannot_rename_store(self):
+        response = self.client.patch(
+            "/api/store", headers=self.auth("caixa1", SENHA),
+            json={"name": "Mercado do Caixa"})
+        self.assertEqual(response.status_code, 403)
+        atual = self.client.get("/api/store", headers=self.auth())
+        self.assertEqual(atual.get_json()["store"]["name"],
+                         "Mercado Alfa")
+
+    def test_rename_store_validation_and_duplicate_name(self):
+        headers = self.auth()
+        vazio = self.client.patch(
+            "/api/store", headers=headers, json={"name": "   "})
+        self.assertEqual(vazio.status_code, 400)
+        longo = self.client.patch(
+            "/api/store", headers=headers, json={"name": "x" * 161})
+        self.assertEqual(longo.status_code, 400)
+        # Colisão normalizada com a outra loja (caixa/acentos/espaços).
+        duplicado = self.client.patch(
+            "/api/store", headers=headers,
+            json={"name": "  MERCADO   beta "})
+        self.assertEqual(duplicado.status_code, 409)
+        self.assertEqual(duplicado.get_json()["code"],
+                         "STORE_NAME_TAKEN")
+        # Renomear para o próprio nome (outra caixa) é permitido.
+        mesmo = self.client.patch(
+            "/api/store", headers=headers,
+            json={"name": "mercado alfa"})
+        self.assertEqual(mesmo.status_code, 200)
+
     def test_last_login_recorded_and_me_exposes_flags(self):
         with self.app.app_context():
             self.assertIsNone(
