@@ -59,6 +59,21 @@ window.estoque = (function() {
         return true;
     }
     
+    // Papel e escape (product-edit.js espelha o enforcement do
+    // backend: operador ajusta quantidade, cadastro é do admin).
+    function canEditCatalog() {
+        return !window.productEdit ||
+            window.productEdit.canEditCatalog(window.productEdit.currentRole());
+    }
+    function esc(value) {
+        return window.productEdit
+            ? window.productEdit.escapeHtml(value)
+            : String(value == null ? '' : value);
+    }
+    function minStockOf(product) {
+        return product.minStock == null ? 5 : Number(product.minStock);
+    }
+
     // ========================================
     // ESTADO E CONFIGURAÇÕES
     // ========================================
@@ -169,16 +184,22 @@ window.estoque = (function() {
                 </div>
                 
                 <div class="d-flex gap-2 flex-wrap">
+                    ${canEditCatalog() ? '' : `
+                    <span class="badge bg-secondary align-self-center"
+                          title="Cadastro, preços e ativação são do administrador">
+                        <i class="bi bi-person"></i> Operador: ajuste de quantidade liberado
+                    </span>`}
                     <button class="btn btn-info" 
                             onclick="window.estoque.showSmartReplenishment()"
                             title="Reposição inteligente baseada em demanda">
                         <i class="bi bi-cpu"></i> Reposição Inteligente
                     </button>
-                    <button class="btn btn-success" 
+                    ${canEditCatalog() ? `
+                    <button class="btn btn-success"
                             onclick="window.estoque.importProducts()"
                             title="Importar produtos via CSV">
                         <i class="bi bi-upload"></i> Importar
-                    </button>
+                    </button>` : ''}
                     
                     <button class="btn btn-outline-secondary" 
                             onclick="window.estoque.exportInventory()"
@@ -192,11 +213,12 @@ window.estoque = (function() {
                         <i class="bi bi-clock-history"></i> Histórico
                     </button>
                     
-                    <button class="btn btn-primary" 
+                    ${canEditCatalog() ? `
+                    <button class="btn btn-primary"
                             onclick="window.modals.openProductModal()"
                             title="Cadastrar novo produto">
                         <i class="bi bi-plus-lg"></i> Novo Produto
-                    </button>
+                    </button>` : ''}
                 </div>
             </div>
         `;
@@ -503,7 +525,7 @@ window.estoque = (function() {
                     <td colspan="8" class="text-center py-5">
                         <i class="bi bi-inbox text-muted" style="font-size: 3rem;"></i>
                         <p class="text-muted mt-3 mb-0">Nenhum produto encontrado</p>
-                        <button class="btn btn-primary btn-sm mt-3" 
+                        <button class="btn btn-primary btn-sm mt-3"
                                 onclick="window.estoque.resetFilters()">
                             <i class="bi bi-arrow-counterclockwise"></i> Limpar Filtros
                         </button>
@@ -511,50 +533,55 @@ window.estoque = (function() {
                 </tr>
             `;
         }
-        
+
         // Atualiza informação de resultados
         updateTableInfo(products.length);
-        
+
+        const catalogEditable = canEditCatalog();
+
         return products.map(p => {
             const status = getStockStatus(p);
             const rotationSpeed = calculateProductRotation(p);
-            
+            const minStock = minStockOf(p);
+            const inactive = p.active === false;
+
             return `
-                <tr class="product-row ${status.class}" data-product-id="${p.id}">
-                    <td>
+                <tr class="product-row ${status.class}${inactive ? ' product-inactive' : ''}" data-product-id="${esc(p.id)}">
+                    <td data-label="Produto">
                         <div class="d-flex align-items-center">
                             <div class="product-icon me-2">
                                 ${getCategoryIcon(p.categoria)}
                             </div>
                             <div>
-                                <strong class="product-name">${p.nome}</strong>
+                                <strong class="product-name">${esc(p.nome)}</strong>
                                 <div class="small text-muted">
-                                    <i class="bi bi-upc-scan"></i> ${p.code || 'S/código'}
-                                    ${rotationSpeed ? `• <span class="badge badge-sm bg-info">${rotationSpeed}</span>` : ''}
+                                    <i class="bi bi-upc-scan"></i> ${esc(p.code || 'S/código')}
+                                    ${rotationSpeed ? `• <span class="badge badge-sm bg-info">${esc(rotationSpeed)}</span>` : ''}
+                                    ${p.expiryDate ? `• <span title="Validade"><i class="bi bi-calendar-x"></i> ${esc(p.expiryDate)}</span>` : ''}
                                 </div>
                             </div>
                         </div>
                     </td>
-                    <td>
+                    <td data-label="Categoria">
                         <span class="badge bg-light text-dark">
-                            ${p.categoria || 'Não definida'}
+                            ${esc(p.categoria || 'Não definida')}
                         </span>
                     </td>
-                    <td>
+                    <td data-label="Estoque">
                         <div class="d-flex align-items-center">
-                            <span class="${p.qtd === 0 ? 'text-danger fw-bold' : p.qtd <= (p.minStock || 5) ? 'text-warning fw-bold' : ''}">
-                                ${p.qtd} ${p.unit || 'un'}
+                            <span class="${p.qtd === 0 ? 'text-danger fw-bold' : p.qtd <= minStock ? 'text-warning fw-bold' : ''}">
+                                ${esc(p.qtd)} ${esc(p.unit || 'un')}
                             </span>
-                            ${p.qtd > 0 ? `
+                            ${p.qtd > 0 && minStock > 0 ? `
                                 <div class="progress ms-2" style="width: 60px; height: 6px;">
-                                    <div class="progress-bar ${getProgressBarClass(p)}" 
+                                    <div class="progress-bar ${getProgressBarClass(p)}"
                                          style="width: ${getStockPercentage(p)}%"
                                          title="${getStockPercentage(p)}% do mínimo"></div>
                                 </div>
                             ` : ''}
                         </div>
                     </td>
-                    <td class="text-primary fw-bold">
+                    <td data-label="Preço" class="text-primary fw-bold">
                         R$ ${window.utils.formatCurrency(p.preco)}
                         ${p.cost ? `
                             <div class="small text-muted">
@@ -562,73 +589,89 @@ window.estoque = (function() {
                             </div>
                         ` : ''}
                     </td>
-                    <td>${p.minStock || 5} ${p.unit || 'un'}</td>
-                    <td>
-                        <strong>${p.sold || 0}</strong>
+                    <td data-label="Estoque Mín.">${esc(minStock)} ${esc(p.unit || 'un')}${p.maxStock != null ? `<div class="small text-muted">Máx. ${esc(p.maxStock)}</div>` : ''}</td>
+                    <td data-label="Vendidos">
+                        <strong>${esc(p.sold || 0)}</strong>
                         ${p.sold > 0 ? `
                             <div class="small text-muted">
                                 R$ ${window.utils.formatCurrency((p.sold || 0) * p.preco)}
                             </div>
                         ` : ''}
                     </td>
-                    <td>
-                        <span class="badge ${status.badge}" title="${status.tooltip || ''}">
+                    <td data-label="Status">
+                        <span class="badge ${status.badge}" title="${esc(status.tooltip || '')}">
                             <i class="bi ${status.icon}"></i> ${status.text}
                         </span>
                     </td>
-                    <td>
-                        <div class="dropdown">
-                            <button class="btn btn-sm btn-outline-secondary dropdown-toggle" 
-                                    type="button" 
-                                    data-bs-toggle="dropdown"
-                                    aria-label="Ações do produto">
-                                <i class="bi bi-three-dots-vertical"></i>
+                    <td data-label="Ações" class="product-actions-cell">
+                        <div class="product-actions">
+                            ${catalogEditable ? `
+                            <button class="btn btn-sm btn-outline-primary product-action-btn"
+                                    onclick="window.modals.openProductModal('${esc(p.id)}')"
+                                    title="Editar cadastro, preços e limites">
+                                <i class="bi bi-pencil"></i><span class="product-action-label"> Editar</span>
+                            </button>` : ''}
+                            <button class="btn btn-sm btn-outline-secondary product-action-btn"
+                                    onclick="window.estoque.adjustStock('${esc(p.id)}')"
+                                    title="Entrada, saída, perda ou ajuste de quantidade">
+                                <i class="bi bi-arrow-left-right"></i><span class="product-action-label"> Ajustar</span>
                             </button>
-                            <ul class="dropdown-menu dropdown-menu-end">
-                                <li>
-                                    <a class="dropdown-item" 
-                                       href="#" 
-                                       onclick="window.modals.openProductModal('${p.id}'); return false;">
-                                        <i class="bi bi-pencil"></i> Editar
-                                    </a>
-                                </li>
-                                <li>
-                                    <a class="dropdown-item" 
-                                       href="#" 
-                                       onclick="window.estoque.adjustStock('${p.id}'); return false;">
-                                        <i class="bi bi-arrow-left-right"></i> Ajustar Estoque
-                                    </a>
-                                </li>
-                                <li>
-                                    <a class="dropdown-item" 
-                                       href="#" 
-                                       onclick="window.estoque.viewHistory('${p.id}'); return false;">
-                                        <i class="bi bi-clock-history"></i> Histórico
-                                    </a>
-                                </li>
-                                <li>
-                                    <a class="dropdown-item" 
-                                       href="#" 
-                                       onclick="window.estoque.generateBarcode('${p.id}'); return false;">
-                                        <i class="bi bi-upc"></i> Código de Barras
-                                    </a>
-                                </li>
-                                <li><hr class="dropdown-divider"></li>
-                                <li>
-                                    <a class="dropdown-item text-danger" 
-                                       href="#" 
-                                       onclick="window.estoque.deleteProduct('${p.id}'); return false;">
-                                        <i class="bi bi-trash"></i> Remover
-                                    </a>
-                                </li>
-                            </ul>
+                            <div class="dropdown">
+                                <button class="btn btn-sm btn-outline-secondary dropdown-toggle product-action-btn"
+                                        type="button"
+                                        data-bs-toggle="dropdown"
+                                        aria-label="Mais ações do produto">
+                                    <i class="bi bi-three-dots-vertical"></i>
+                                </button>
+                                <ul class="dropdown-menu dropdown-menu-end">
+                                    ${catalogEditable ? `
+                                    <li>
+                                        <a class="dropdown-item" href="#"
+                                           onclick="window.estoque.duplicateProduct('${esc(p.id)}'); return false;">
+                                            <i class="bi bi-copy"></i> Duplicar produto
+                                        </a>
+                                    </li>
+                                    <li>
+                                        <a class="dropdown-item" href="#"
+                                           onclick="window.estoque.toggleActiveProduct('${esc(p.id)}'); return false;">
+                                            <i class="bi ${inactive ? 'bi-check-circle' : 'bi-pause-circle'}"></i>
+                                            ${inactive ? 'Reativar produto' : 'Inativar produto'}
+                                        </a>
+                                    </li>` : `
+                                    <li>
+                                        <span class="dropdown-item-text text-muted small">
+                                            Cadastro e preços: somente administrador
+                                        </span>
+                                    </li>`}
+                                    <li>
+                                        <a class="dropdown-item" href="#"
+                                           onclick="window.estoque.viewHistory('${esc(p.id)}'); return false;">
+                                            <i class="bi bi-clock-history"></i> Histórico
+                                        </a>
+                                    </li>
+                                    <li>
+                                        <a class="dropdown-item" href="#"
+                                           onclick="window.estoque.generateBarcode('${esc(p.id)}'); return false;">
+                                            <i class="bi bi-upc"></i> Código de Barras
+                                        </a>
+                                    </li>
+                                    ${catalogEditable ? `
+                                    <li><hr class="dropdown-divider"></li>
+                                    <li>
+                                        <a class="dropdown-item text-danger" href="#"
+                                           onclick="window.estoque.deleteProduct('${esc(p.id)}'); return false;">
+                                            <i class="bi bi-trash"></i> Remover
+                                        </a>
+                                    </li>` : ''}
+                                </ul>
+                            </div>
                         </div>
                     </td>
                 </tr>
             `;
         }).join('');
     }
-    
+
     // ========================================
     // FUNÇÕES AUXILIARES DE RENDERIZAÇÃO
     // ========================================
@@ -655,7 +698,17 @@ window.estoque = (function() {
     
     function getStockStatus(product) {
         const qty = product.qtd || 0;
-        const minStock = product.minStock || 5;
+        const minStock = minStockOf(product);
+
+        if (product.active === false) {
+            return {
+                class: 'row-inactive',
+                badge: 'bg-secondary',
+                icon: 'bi-pause-circle-fill',
+                text: 'Inativo',
+                tooltip: 'Produto inativo (não aparece como disponível)'
+            };
+        }
         
         if (qty === 0) {
             return {
@@ -714,7 +767,8 @@ window.estoque = (function() {
     }
     
     function getStockPercentage(product) {
-        const minStock = product.minStock || 5;
+        const minStock = minStockOf(product);
+        if (minStock <= 0) return 100;
         return Math.min(100, Math.round((product.qtd / minStock) * 100));
     }
     
@@ -874,15 +928,15 @@ window.estoque = (function() {
             html: `
                 <div class="text-start">
                     <div class="alert alert-info mb-3">
-                        <strong>${product.nome}</strong><br>
-                        <small class="text-muted">${product.code || 'Sem código'}</small>
+                        <strong>${esc(product.nome)}</strong><br>
+                        <small class="text-muted">${esc(product.code || 'Sem código')}</small>
                     </div>
                     
                     <div class="mb-3">
                         <label class="form-label fw-bold">Estoque Atual</label>
                         <input type="text" 
                                class="form-control form-control-lg text-center" 
-                               value="${product.qtd} ${product.unit || 'un'}" 
+                               value="${esc(product.qtd)} ${esc(product.unit || 'un')}" 
                                readonly>
                     </div>
                     
@@ -899,12 +953,12 @@ window.estoque = (function() {
                     
                     <div class="mb-3">
                         <label class="form-label fw-bold">Quantidade *</label>
-                        <input type="number" 
-                               id="movement-qty" 
-                               class="form-control form-control-lg" 
-                               min="0" 
-                               step="1"
-                               placeholder="Digite a quantidade"
+                        <input type="text"
+                               id="movement-qty"
+                               class="form-control form-control-lg"
+                               inputmode="decimal"
+                               autocomplete="off"
+                               placeholder="Digite a quantidade (aceita 1,5 para KG/L)"
                                required>
                     </div>
                     
@@ -922,7 +976,7 @@ window.estoque = (function() {
                     </div>
                 </div>
             `,
-            width: '600px',
+            width: 'min(600px, 94vw)',
             showCancelButton: true,
             confirmButtonText: '<i class="bi bi-check-circle"></i> Confirmar Movimentação',
             cancelButtonText: '<i class="bi bi-x-circle"></i> Cancelar',
@@ -934,31 +988,20 @@ window.estoque = (function() {
                 
                 function updatePreview() {
                     const type = typeSelect.value;
-                    const qty = parseInt(qtyInput.value) || 0;
-                    
-                    if (qty > 0) {
-                        let newQty = product.qtd;
-                        
-                        switch(type) {
-                            case 'add':
-                            case 'return':
-                                newQty += qty;
-                                break;
-                            case 'remove':
-                            case 'loss':
-                                newQty = Math.max(0, newQty - qty);
-                                break;
-                            case 'adjust':
-                                newQty = qty;
-                                break;
-                        }
+                    const result = window.productEdit
+                        ? window.productEdit.computeStockMovement(
+                            product.qtd, type, qtyInput.value)
+                        : { ok: false };
+
+                    if (result.ok) {
+                        const newQty = result.newQty;
                         
                         preview.style.display = 'block';
                         previewValue.textContent = `${newQty} ${product.unit || 'un'}`;
                         
                         if (newQty === 0) {
                             previewValue.className = 'h4 mb-0 mt-2 text-danger';
-                        } else if (newQty <= (product.minStock || 5)) {
+                        } else if (newQty <= minStockOf(product)) {
                             previewValue.className = 'h4 mb-0 mt-2 text-warning';
                         } else {
                             previewValue.className = 'h4 mb-0 mt-2 text-success';
@@ -974,21 +1017,21 @@ window.estoque = (function() {
             },
             preConfirm: () => {
                 const type = document.getElementById('movement-type').value;
-                const qty = parseInt(document.getElementById('movement-qty').value);
+                const qtyText = document.getElementById('movement-qty').value;
                 const obs = document.getElementById('movement-obs').value.trim();
-                
-                if (isNaN(qty) || qty <= 0) {
-                    Swal.showValidationMessage('Por favor, informe uma quantidade válida');
+                const qty = window.productEdit
+                    ? window.productEdit.parseQuantity(qtyText)
+                    : Number(String(qtyText).replace(',', '.'));
+                const result = window.productEdit
+                    ? window.productEdit.computeStockMovement(
+                        product.qtd, type, qtyText)
+                    : { ok: qty > 0, error: 'Informe uma quantidade válida.' };
+
+                if (!result.ok) {
+                    Swal.showValidationMessage(result.error);
                     return false;
                 }
-                
-                if (type === 'remove' && qty > product.qtd) {
-                    Swal.showValidationMessage(
-                        `Quantidade indisponível. Estoque atual: ${product.qtd} ${product.unit || 'un'}`
-                    );
-                    return false;
-                }
-                
+
                 return { type, qty, obs };
             }
         }).then((result) => {
@@ -1004,28 +1047,19 @@ window.estoque = (function() {
         let newQty = oldQty;
         let movementType = '';
         
-        switch(type) {
-            case 'add':
-                newQty += qty;
-                movementType = 'entrada';
-                break;
-            case 'remove':
-                newQty = Math.max(0, newQty - qty);
-                movementType = 'saida';
-                break;
-            case 'adjust':
-                newQty = qty;
-                movementType = 'ajuste';
-                break;
-            case 'return':
-                newQty += qty;
-                movementType = 'devolucao';
-                break;
-            case 'loss':
-                newQty = Math.max(0, newQty - qty);
-                movementType = 'perda';
-                break;
+        const movementTypes = {
+            add: 'entrada', remove: 'saida', adjust: 'ajuste',
+            return: 'devolucao', loss: 'perda'
+        };
+        movementType = movementTypes[type] || 'ajuste';
+        const computed = window.productEdit
+            ? window.productEdit.computeStockMovement(oldQty, type, qty)
+            : { ok: true, newQty: qty };
+        if (!computed.ok) {
+            window.utils.showToast(computed.error, 'error');
+            return;
         }
+        newQty = computed.newQty;
         
         const updatedProduct = { ...product, qtd: newQty };
         window.state.updateProduct(product.id, updatedProduct);
@@ -2242,13 +2276,21 @@ ${barcodeArt}
     
     function deleteProduct(id) {
         if (!checkDependencies()) return;
-        
+        if (!canEditCatalog()) {
+            window.utils.showToast(
+                'Remover produto é ação do administrador.', 'warning');
+            return;
+        }
+
         const product = window.state.getProducts().find(p => p.id === id);
         if (!product) return;
-        
+
         window.utils.showConfirm(
             'Remover produto?',
-            `Tem certeza que deseja remover "${product.nome}"? Esta ação não poderá ser desfeita.`
+            `Remover "${product.nome}" do cadastro? A exclusão é ` +
+            'sincronizada para os outros aparelhos e não poderá ser ' +
+            'desfeita; o histórico de vendas é preservado. Para ' +
+            'apenas tirar de circulação, use "Inativar produto".'
         ).then((result) => {
             if (result.isConfirmed) {
                 window.state.deleteProduct(id);
@@ -2257,7 +2299,46 @@ ${barcodeArt}
             }
         });
     }
-    
+
+    function duplicateProduct(id) {
+        if (!checkDependencies()) return;
+        if (!canEditCatalog()) {
+            window.utils.showToast(
+                'Duplicar produto é ação do administrador.', 'warning');
+            return;
+        }
+        const product = window.state.getProducts().find(p => p.id === id);
+        if (!product || !window.productEdit) return;
+
+        const copy = window.productEdit.duplicateProductData(product);
+        const newId = window.state.addProduct(copy);
+        window.utils.showToast(
+            'Produto duplicado sem código/EAN e com estoque zerado. ' +
+            'Edite a cópia para completar o cadastro.', 'success');
+        window.estoque.render();
+        if (newId && window.modals?.openProductModal) {
+            window.modals.openProductModal(newId);
+        }
+    }
+
+    function toggleActiveProduct(id) {
+        if (!checkDependencies()) return;
+        if (!canEditCatalog()) {
+            window.utils.showToast(
+                'Inativar/reativar produto é ação do administrador.', 'warning');
+            return;
+        }
+        const product = window.state.getProducts().find(p => p.id === id);
+        if (!product) return;
+
+        const nextActive = product.active === false;
+        window.state.updateProduct(id, { active: nextActive });
+        window.utils.showToast(
+            nextActive ? 'Produto reativado.' : 'Produto inativado.',
+            'success');
+        window.estoque.render();
+    }
+
     function initializeComponents() {
         setTimeout(() => {
             initMovementChart();
@@ -2429,6 +2510,8 @@ ${barcodeArt}
         changeSort,
         resetFilters,
         adjustStock,
+        duplicateProduct,
+        toggleActiveProduct,
         viewHistory,
         viewMovementHistory,
         deleteProduct,

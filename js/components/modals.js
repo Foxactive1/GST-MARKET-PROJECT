@@ -46,109 +46,242 @@ window.modals = (function() {
 
     function showProductModal(product) {
         const isEditing = !!product;
-        // Obter lista de fornecedores para o select
+        const pe = window.productEdit;
+
+        // Backend: operador não cadastra nem altera cadastro/preço
+        // de produto (403 no sync). Em vez de deixar salvar e o
+        // sync recusar depois, explica aqui e aponta o caminho
+        // permitido (ajustar quantidade no Estoque).
+        if (pe && !pe.canEditCatalog(pe.currentRole())) {
+            Swal.fire({
+                icon: 'info',
+                title: 'Cadastro somente para administradores',
+                text: 'Seu usuário pode ajustar a quantidade em estoque ' +
+                      'pelo botão "Ajustar" na lista de produtos. ' +
+                      'Cadastro, preços e ativação são do administrador.',
+                confirmButtonText: 'Entendi'
+            });
+            return;
+        }
+
+        const esc = pe ? pe.escapeHtml : (v) => String(v == null ? '' : v);
         const suppliers = window.state.getSuppliers() || [];
+        const products = window.state.getProducts() || [];
+
+        // Categoria é texto livre no modelo: preserva categorias
+        // fora da lista padrão (antes o select voltava para
+        // "Alimentos" e salvar trocava a categoria em silêncio).
+        const defaultCategories = ['Alimentos', 'Bebidas', 'Higiene', 'Limpeza', 'Outros'];
+        const categories = [...new Set([
+            ...defaultCategories,
+            ...products.map(p => p.categoria).filter(Boolean)
+        ])].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+
+        const defaultUnits = [
+            ['UN', 'Unidade (UN)'], ['KG', 'Quilograma (KG)'],
+            ['L', 'Litro (L)'], ['CX', 'Caixa (CX)'], ['PCT', 'Pacote (PCT)']
+        ];
+        const currentUnit = product?.unit || 'UN';
+        const units = defaultUnits.some(([value]) => value === currentUnit)
+            ? defaultUnits
+            : [...defaultUnits, [currentUnit, currentUnit]];
+
+        const minStockValue = product?.minStock == null ? 5 : product.minStock;
+        const maxStockValue = product?.maxStock == null ? '' : product.maxStock;
+        const expiryValue = product?.expiryDate || product?.expires_on || '';
 
         Swal.fire({
             title: isEditing ? 'Editar Produto' : 'Novo Produto',
+            width: 'min(720px, 94vw)',
             html: `
                 <div class="text-start">
                     <div class="mb-3">
-                        <label class="form-label">Nome do Produto *</label>
-                        <input id="prod-nome" class="form-control" value="${product?.nome || ''}" placeholder="Ex: Arroz Tipo 1 5kg">
+                        <label class="form-label" for="prod-nome">Nome do Produto *</label>
+                        <input id="prod-nome" class="form-control" maxlength="200"
+                               value="${esc(product?.nome || '')}" placeholder="Ex: Arroz Tipo 1 5kg">
                     </div>
-                    
+
                     <div class="row g-3 mb-3">
-                        <div class="col-md-6">
-                            <label class="form-label">Código/EAN</label>
-                            <input id="prod-code" class="form-control" value="${product?.code || ''}" placeholder="789...">
+                        <div class="col-12 col-md-6">
+                            <label class="form-label" for="prod-code">Código/EAN</label>
+                            <input id="prod-code" class="form-control" maxlength="80"
+                                   inputmode="numeric" autocomplete="off"
+                                   value="${esc(product?.code || '')}" placeholder="789...">
+                            <div id="prod-code-feedback" class="small mt-1"></div>
                         </div>
-                        <div class="col-md-6">
-                            <label class="form-label">Categoria</label>
-                            <select id="prod-categoria" class="form-select">
-                                <option value="Alimentos" ${product?.categoria === 'Alimentos' ? 'selected' : ''}>Alimentos</option>
-                                <option value="Bebidas" ${product?.categoria === 'Bebidas' ? 'selected' : ''}>Bebidas</option>
-                                <option value="Higiene" ${product?.categoria === 'Higiene' ? 'selected' : ''}>Higiene</option>
-                                <option value="Limpeza" ${product?.categoria === 'Limpeza' ? 'selected' : ''}>Limpeza</option>
-                                <option value="Outros" ${product?.categoria === 'Outros' ? 'selected' : ''}>Outros</option>
-                            </select>
+                        <div class="col-12 col-md-6">
+                            <label class="form-label" for="prod-categoria">Categoria</label>
+                            <input id="prod-categoria" class="form-control" maxlength="120"
+                                   list="prod-categorias" autocomplete="off"
+                                   value="${esc(product?.categoria || '')}"
+                                   placeholder="Ex: Alimentos">
+                            <datalist id="prod-categorias">
+                                ${categories.map(c => `<option value="${esc(c)}"></option>`).join('')}
+                            </datalist>
                         </div>
                     </div>
-                    
+
                     <div class="row g-3">
-                        <div class="col-md-4">
-                            <label class="form-label">Quantidade *</label>
-                            <input type="number" id="prod-qtd" class="form-control" value="${product?.qtd || ''}" min="0">
+                        <div class="col-6 col-md-4">
+                            <label class="form-label" for="prod-qtd">Quantidade *</label>
+                            <input type="text" id="prod-qtd" class="form-control"
+                                   inputmode="decimal" autocomplete="off"
+                                   value="${product?.qtd == null ? '' : esc(product.qtd)}"
+                                   placeholder="0">
                         </div>
-                        <div class="col-md-4">
-                            <label class="form-label">Preço (R$) *</label>
-                            <input type="text" id="prod-preco" class="form-control" 
-                                   value="${product?.preco ? window.utils.formatCurrency(product.preco) : ''}" 
-                                   placeholder="0,00"
-                                   oninput="this.value = window.utils.maskCurrencyInput(this.value)">
-                        </div>
-                        <div class="col-md-4">
-                            <label class="form-label">Estoque Mín.</label>
-                            <input type="number" id="prod-min" class="form-control" value="${product?.minStock || 5}" min="0">
-                        </div>
-                    </div>
-                    
-                    <div class="row g-3 mt-2">
-                        <div class="col-md-6">
-                            <label class="form-label">Unidade</label>
+                        <div class="col-6 col-md-4">
+                            <label class="form-label" for="prod-unit">Unidade</label>
                             <select id="prod-unit" class="form-select">
-                                <option value="UN" ${product?.unit === 'UN' ? 'selected' : ''}>Unidade (UN)</option>
-                                <option value="KG" ${product?.unit === 'KG' ? 'selected' : ''}>Quilograma (KG)</option>
-                                <option value="L" ${product?.unit === 'L' ? 'selected' : ''}>Litro (L)</option>
-                                <option value="CX" ${product?.unit === 'CX' ? 'selected' : ''}>Caixa (CX)</option>
-                                <option value="PCT" ${product?.unit === 'PCT' ? 'selected' : ''}>Pacote (PCT)</option>
-                            </select>
-                        </div>
-                        <div class="col-md-6">
-                            <label class="form-label">Preço de Custo (opcional)</label>
-                            <input type="text" id="prod-cost" class="form-control" 
-                                   value="${product?.cost ? window.utils.formatCurrency(product.cost) : ''}" 
-                                   placeholder="0,00"
-                                   oninput="this.value = window.utils.maskCurrencyInput(this.value)">
-                        </div>
-                    </div>
-                    
-                    <!-- NOVO: Campo de fornecedor -->
-                    <div class="row g-3 mt-2">
-                        <div class="col-md-12">
-                            <label class="form-label">Fornecedor</label>
-                            <select id="prod-supplier" class="form-select">
-                                <option value="">Nenhum</option>
-                                ${suppliers.map(s => 
-                                    `<option value="${s.id}" ${product?.supplierId === s.id ? 'selected' : ''}>${s.nome}</option>`
+                                ${units.map(([value, label]) =>
+                                    `<option value="${esc(value)}" ${currentUnit === value ? 'selected' : ''}>${esc(label)}</option>`
                                 ).join('')}
                             </select>
-                            <small class="text-muted">Selecione o fornecedor para integração com o estoque inteligente.</small>
+                        </div>
+                        <div class="col-6 col-md-4">
+                            <label class="form-label" for="prod-active">Situação</label>
+                            <select id="prod-active" class="form-select">
+                                <option value="true" ${product?.active !== false ? 'selected' : ''}>Ativo</option>
+                                <option value="false" ${product?.active === false ? 'selected' : ''}>Inativo</option>
+                            </select>
                         </div>
                     </div>
+
+                    <div class="row g-3 mt-1">
+                        <div class="col-6 col-md-4">
+                            <label class="form-label" for="prod-preco">Preço de Venda (R$) *</label>
+                            <input type="text" id="prod-preco" class="form-control"
+                                   inputmode="decimal" autocomplete="off"
+                                   value="${product?.preco ? window.utils.formatCurrency(product.preco) : ''}"
+                                   placeholder="0,00"
+                                   oninput="this.value = window.utils.maskCurrencyInput(this.value)">
+                        </div>
+                        <div class="col-6 col-md-4">
+                            <label class="form-label" for="prod-cost">Preço de Custo (R$)</label>
+                            <input type="text" id="prod-cost" class="form-control"
+                                   inputmode="decimal" autocomplete="off"
+                                   value="${product?.cost ? window.utils.formatCurrency(product.cost) : ''}"
+                                   placeholder="0,00"
+                                   oninput="this.value = window.utils.maskCurrencyInput(this.value)">
+                        </div>
+                        <div class="col-12 col-md-4 d-flex align-items-end">
+                            <div id="prod-margin" class="small pb-2"></div>
+                        </div>
+                    </div>
+
+                    <div class="row g-3 mt-1">
+                        <div class="col-6 col-md-4">
+                            <label class="form-label" for="prod-min">Estoque Mínimo</label>
+                            <input type="text" id="prod-min" class="form-control"
+                                   inputmode="decimal" autocomplete="off"
+                                   value="${esc(minStockValue)}" placeholder="0">
+                        </div>
+                        <div class="col-6 col-md-4">
+                            <label class="form-label" for="prod-max">Estoque Máximo</label>
+                            <input type="text" id="prod-max" class="form-control"
+                                   inputmode="decimal" autocomplete="off"
+                                   value="${esc(maxStockValue)}" placeholder="Sem limite">
+                        </div>
+                        <div class="col-12 col-md-4">
+                            <label class="form-label" for="prod-expiry">Validade</label>
+                            <input type="date" id="prod-expiry" class="form-control"
+                                   value="${esc(expiryValue)}">
+                        </div>
+                    </div>
+
+                    <div class="row g-3 mt-1">
+                        <div class="col-md-12">
+                            <label class="form-label" for="prod-supplier">Fornecedor</label>
+                            <select id="prod-supplier" class="form-select">
+                                <option value="">Nenhum</option>
+                                ${suppliers.map(s =>
+                                    `<option value="${esc(s.id)}" ${product?.supplierId === s.id ? 'selected' : ''}>${esc(s.nome)}${s.active === false ? ' (inativo)' : ''}</option>`
+                                ).join('')}
+                            </select>
+                            <small class="text-muted">Fornecedor alimenta a reposição inteligente e os pedidos de compra.</small>
+                        </div>
+                    </div>
+                    <div id="prod-warnings" class="small mt-2"></div>
                 </div>
             `,
             showCancelButton: true,
-            confirmButtonText: isEditing ? 'Atualizar' : 'Cadastrar',
+            confirmButtonText: isEditing ? 'Salvar alterações' : 'Cadastrar produto',
             cancelButtonText: 'Cancelar',
+            didOpen: () => {
+                const codeInput = document.getElementById('prod-code');
+                const codeFeedback = document.getElementById('prod-code-feedback');
+                const precoInput = document.getElementById('prod-preco');
+                const costInput = document.getElementById('prod-cost');
+                const marginBox = document.getElementById('prod-margin');
+
+                function checkCode() {
+                    const code = codeInput.value.trim();
+                    const conflict = code && products.find(p =>
+                        p.id !== product?.id &&
+                        String(p.code || '').trim().toLowerCase() === code.toLowerCase());
+                    codeInput.classList.toggle('is-invalid', !!conflict);
+                    codeFeedback.className = 'small mt-1 ' +
+                        (conflict ? 'text-danger' : 'text-muted');
+                    codeFeedback.textContent = conflict
+                        ? `Este código já é usado por "${conflict.nome}".`
+                        : '';
+                }
+
+                function checkMargin() {
+                    const preco = window.utils.parseMonetaryValue(precoInput.value);
+                    const cost = costInput.value
+                        ? window.utils.parseMonetaryValue(costInput.value) : null;
+                    if (!preco || cost === null || cost === undefined) {
+                        marginBox.textContent = '';
+                        return;
+                    }
+                    const margin = preco - cost;
+                    const percent = preco > 0 ? (margin / preco) * 100 : 0;
+                    marginBox.className = 'small pb-2 ' +
+                        (margin < 0 ? 'text-danger fw-bold' : 'text-success');
+                    marginBox.textContent = margin < 0
+                        ? `Margem negativa: R$ ${window.utils.formatCurrency(margin)} por unidade.`
+                        : `Margem: R$ ${window.utils.formatCurrency(margin)} (${percent.toFixed(1).replace('.', ',')}%) por unidade.`;
+                }
+
+                codeInput.addEventListener('input', checkCode);
+                precoInput.addEventListener('input', checkMargin);
+                costInput.addEventListener('input', checkMargin);
+                checkCode();
+                checkMargin();
+                document.getElementById('prod-nome').focus();
+            },
             preConfirm: () => {
-                const nome = document.getElementById('prod-nome').value.trim();
-                const code = document.getElementById('prod-code').value.trim();
-                const categoria = document.getElementById('prod-categoria').value;
-                const qtd = parseInt(document.getElementById('prod-qtd').value) || 0;
-                const precoStr = document.getElementById('prod-preco').value;
-                const preco = window.utils.parseMonetaryValue(precoStr);
-                const minStock = parseInt(document.getElementById('prod-min').value) || 5;
-                const unit = document.getElementById('prod-unit').value;
+                const parseQty = pe
+                    ? pe.parseQuantity
+                    : (v) => (v === '' ? null : Number(String(v).replace(',', '.')));
                 const costStr = document.getElementById('prod-cost').value;
-                const cost = costStr ? window.utils.parseMonetaryValue(costStr) : null;
-                const supplierId = document.getElementById('prod-supplier').value || null;
+                const maxStr = document.getElementById('prod-max').value.trim();
 
                 const data = {
-                    nome, code, categoria, qtd, preco, minStock, unit, cost, supplierId
+                    nome: document.getElementById('prod-nome').value.trim(),
+                    code: document.getElementById('prod-code').value.trim(),
+                    categoria: document.getElementById('prod-categoria').value.trim() || 'Outros',
+                    qtd: parseQty(document.getElementById('prod-qtd').value),
+                    preco: window.utils.parseMonetaryValue(
+                        document.getElementById('prod-preco').value),
+                    cost: costStr ? window.utils.parseMonetaryValue(costStr) : null,
+                    minStock: parseQty(document.getElementById('prod-min').value),
+                    maxStock: maxStr ? parseQty(maxStr) : null,
+                    unit: document.getElementById('prod-unit').value,
+                    supplierId: document.getElementById('prod-supplier').value || null,
+                    expiryDate: document.getElementById('prod-expiry').value || null,
+                    active: document.getElementById('prod-active').value === 'true'
                 };
 
-                if (!window.utils.validateProduct(data)) {
+                if (pe) {
+                    const validation = pe.validateProductData(
+                        data, products, product?.id || null);
+                    if (validation.errors.length) {
+                        Swal.showValidationMessage(validation.errors[0]);
+                        return false;
+                    }
+                    data._warnings = validation.warnings;
+                } else if (!window.utils.validateProduct(data)) {
                     Swal.showValidationMessage('Preencha todos os campos obrigatórios corretamente.');
                     return false;
                 }
@@ -157,6 +290,8 @@ window.modals = (function() {
             }
         }).then((result) => {
             if (result.isConfirmed) {
+                const warnings = result.value._warnings || [];
+                delete result.value._warnings;
                 if (isEditing) {
                     window.state.updateProduct(product.id, result.value);
                     window.utils.showToast('Produto atualizado!', 'success');
@@ -164,11 +299,14 @@ window.modals = (function() {
                     window.state.addProduct(result.value);
                     window.utils.showToast('Produto cadastrado!', 'success');
                 }
+                warnings.forEach(warning =>
+                    window.utils.showToast(warning, 'warning'));
 
                 refreshCurrentModule();
             }
         });
     }
+
 
     // ========================================
     // MODAL DE CLIENTE (mantido original)

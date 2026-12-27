@@ -397,3 +397,75 @@ footer small { color: var(--gst-muted) !important; }
 [data-theme="dark"] .region-stat { background: #16162a; }
 [data-theme="dark"] .region-stat-value { color: #f1f5f9; }
 [data-theme="dark"] .region-stat-value.avg { color: #60a5fa; }
+
+/* =====================================================
+   ESTOQUE — ações de edição e lista em cards no celular
+   Escopado em #products-table para não afetar outras telas.
+   ===================================================== */
+#products-table .product-actions {
+  display: flex;
+  gap: .35rem;
+  align-items: center;
+  justify-content: flex-end;
+}
+#products-table .product-action-btn {
+  min-height: 38px;
+  white-space: nowrap;
+}
+#products-table .product-row.product-inactive {
+  opacity: .62;
+}
+
+@media (max-width: 767.98px) {
+  #products-table thead { display: none; }
+  #products-table,
+  #products-table tbody,
+  #products-table tr,
+  #products-table td {
+    display: block;
+    width: 100%;
+  }
+  #products-table tbody tr {
+    border: 1px solid var(--gst-line, rgba(148, 163, 184, .35));
+    border-radius: 14px;
+    margin-bottom: .85rem;
+    padding: .45rem .8rem;
+  }
+  #products-table tbody td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: .45rem 0;
+    border: none;
+    text-align: right;
+  }
+  #products-table tbody td::before {
+    content: attr(data-label);
+    font-size: .72rem;
+    font-weight: 700;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+    color: var(--gst-muted, #94a3b8);
+    text-align: left;
+  }
+  #products-table tbody td[data-label="Produto"] {
+    text-align: left;
+  }
+  #products-table tbody td[data-label="Produto"]::before {
+    display: none;
+  }
+  #products-table .product-actions-cell {
+    padding-top: .65rem;
+  }
+  #products-table .product-actions {
+    flex: 1;
+    justify-content: stretch;
+  }
+  #products-table .product-actions > .product-action-btn {
+    flex: 1;
+  }
+  #products-table .product-action-btn {
+    min-height: 44px;
+  }
+}
