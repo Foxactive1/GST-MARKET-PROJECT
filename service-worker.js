@@ -32,7 +32,7 @@
 // CONFIGURAÇÃO
 // ============================================================================
 
-const CACHE_VERSION = 'v1.0.11'; // Estoque: edição completa, ações rápidas e cards mobile
+const CACHE_VERSION = 'v1.0.12'; // Estoque/PDV: inativo fora da venda, cache e limiar zero
 
 const CACHE_PREFIX = 'gst-';
 

@@ -299,6 +299,7 @@ window.modals = (function() {
                     window.state.addProduct(result.value);
                     window.utils.showToast('Produto cadastrado!', 'success');
                 }
+                window.estoque?.invalidateFilterCache?.();
                 warnings.forEach(warning =>
                     window.utils.showToast(warning, 'warning'));
 

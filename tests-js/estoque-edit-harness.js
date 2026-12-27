@@ -109,4 +109,40 @@ assert.strictEqual(
   'A &quot;B&quot; &lt;script&gt;');
 console.log('G escape ok');
 
-console.log('HARNESS ESTOQUE-EDIT: 7 cenários OK');
+// H: inativo não é vendável; legado sem active continua ativo.
+assert.strictEqual(pe.isSellable({ active: false, qtd: 10 }), false);
+assert.strictEqual(pe.isSellable({ active: true, qtd: 10 }), true);
+assert.strictEqual(pe.isSellable({ qtd: 10 }), true);
+assert.strictEqual(pe.isSellable(null), false);
+console.log('H inativo fora da venda ok');
+
+// I: mínimo 0 é limiar válido nos filtros, igual ao status:
+// estoque positivo com mínimo 0 não é baixo; ausência usa 5.
+assert.strictEqual(pe.minStockOf({ minStock: 0 }), 0);
+assert.strictEqual(pe.minStockOf({}), 5);
+assert.strictEqual(pe.minStockOf({ minStock: null }), 5);
+const zeroMin = { qtd: 3, minStock: 0 };
+assert.strictEqual(pe.matchesStockStatus(zeroMin, 'low'), false);
+assert.strictEqual(pe.matchesStockStatus(zeroMin, 'critical'), false);
+assert.strictEqual(pe.matchesStockStatus(zeroMin, 'excess'), true);
+assert.strictEqual(pe.matchesStockStatus({ qtd: 3 }, 'low'), true);
+assert.strictEqual(pe.matchesStockStatus({ qtd: 0, minStock: 0 }, 'critical'), true);
+assert.strictEqual(pe.matchesStockStatus({ qtd: 10, minStock: 5 }, 'ok'), true);
+assert.strictEqual(pe.matchesStockStatus({ qtd: 10, minStock: 5 }, 'low'), false);
+console.log('I limiar zero nos filtros ok');
+
+// J: assinatura muda ao alternar ativo/quantidade/mínimo,
+// invalidando cache de listagem mesmo com a mesma contagem.
+const before = [{ id: 'p1', nome: 'Arroz', qtd: 10, minStock: 5, active: true }];
+const toggled = [{ ...before[0], active: false }];
+assert.notStrictEqual(
+  pe.productListSignature(before), pe.productListSignature(toggled));
+assert.notStrictEqual(
+  pe.productListSignature(before),
+  pe.productListSignature([{ ...before[0], qtd: 9 }]));
+assert.strictEqual(
+  pe.productListSignature(before),
+  pe.productListSignature([{ ...before[0] }]));
+console.log('J assinatura invalida cache ok');
+
+console.log('HARNESS ESTOQUE-EDIT: 10 cenários OK');

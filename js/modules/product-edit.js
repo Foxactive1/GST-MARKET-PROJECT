@@ -216,6 +216,47 @@ window.productEdit = (function () {
         return role === 'admin' || role === 'operador' || !role;
     }
 
+    // Produto legado sem o campo active é ativo (ausência não é
+    // inativação); só active === false tira o produto da venda.
+    function isSellable(product) {
+        return !!product && product.active !== false;
+    }
+
+    // Limiar de estoque mínimo: ausência usa o padrão 5, mas
+    // mínimo 0 é escolha válida e não vira 5 (nada de || 5).
+    function minStockOf(product) {
+        return !product || product.minStock == null
+            ? 5
+            : Number(product.minStock);
+    }
+
+    // Mesmo critério do status exibido no estoque, para os
+    // filtros não divergirem dele (mínimo 0 inclusive).
+    function matchesStockStatus(product, status) {
+        const minStock = minStockOf(product);
+        const qty = product ? product.qtd : 0;
+        switch (status) {
+            case 'critical': return qty === 0;
+            case 'low':      return qty > 0 && qty <= minStock;
+            case 'ok':       return qty > minStock && qty <= minStock * 3;
+            case 'excess':   return qty > minStock * 3;
+            default:         return true;
+        }
+    }
+
+    // Assinatura dos campos exibidos/vendáveis: qualquer mutação
+    // (alternar ativo, quantidade, mínimo, cadastro) muda a
+    // assinatura e invalida caches de listagem que a incluam.
+    function productListSignature(products) {
+        return (Array.isArray(products) ? products : [])
+            .map(function (p) {
+                return [p.id, p.active === false ? 0 : 1, p.qtd,
+                    p.minStock, p.nome, p.code, p.categoria, p.preco]
+                    .join(':');
+            })
+            .join('|');
+    }
+
     function currentRole() {
         try {
             return window.auth?.getUser?.()?.role || null;
@@ -232,6 +273,10 @@ window.productEdit = (function () {
         computeStockMovement: computeStockMovement,
         canEditCatalog: canEditCatalog,
         canAdjustStock: canAdjustStock,
+        isSellable: isSellable,
+        minStockOf: minStockOf,
+        matchesStockStatus: matchesStockStatus,
+        productListSignature: productListSignature,
         currentRole: currentRole
     };
 })();

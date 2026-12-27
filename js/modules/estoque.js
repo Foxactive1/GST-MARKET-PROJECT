@@ -71,7 +71,13 @@ window.estoque = (function() {
             : String(value == null ? '' : value);
     }
     function minStockOf(product) {
-        return product.minStock == null ? 5 : Number(product.minStock);
+        return window.productEdit
+            ? window.productEdit.minStockOf(product)
+            : (product.minStock == null ? 5 : Number(product.minStock));
+    }
+    function invalidateFilterCache() {
+        filteredProductsCache = null;
+        lastFilterParams = null;
     }
 
     // ========================================
@@ -161,7 +167,7 @@ window.estoque = (function() {
     
     function renderHeader(state) {
         const lowStockCount = state.products.filter(p => 
-            p.qtd <= (p.minStock || 5) && p.qtd > 0
+            p.qtd <= minStockOf(p) && p.qtd > 0
         ).length;
         
         const criticalStockCount = state.products.filter(p => 
@@ -298,7 +304,7 @@ window.estoque = (function() {
         const inventoryValue = calculateInventoryValue(state.products);
         const totalItems = calculateTotalItems(state.products);
         const lowStockCount = state.products.filter(p => 
-            p.qtd <= (p.minStock || 5) && p.qtd > 0
+            p.qtd <= minStockOf(p) && p.qtd > 0
         ).length;
         const outOfStockCount = state.products.filter(p => p.qtd === 0).length;
         const avgRotation = calculateAverageRotation(state.products);
@@ -359,7 +365,7 @@ window.estoque = (function() {
     function renderStockAlerts(products) {
         const criticalProducts = products.filter(p => p.qtd === 0);
         const lowStockProducts = products.filter(p => 
-            p.qtd > 0 && p.qtd <= (p.minStock || 5)
+            p.qtd > 0 && p.qtd <= minStockOf(p)
         );
         
         if (criticalProducts.length === 0 && lowStockProducts.length === 0) {
@@ -794,10 +800,14 @@ window.estoque = (function() {
     const category   = document.getElementById('estoque-categoria')?.value || 'all';
     const status     = document.getElementById('estoque-status')?.value   || 'all';
 
-    // CORREÇÃO: inclui o total de produtos na chave para invalidar
-    // o cache quando a lista mudar (add/edit/delete)
-    const productCount = window.state.getProducts().length;
-    const filterKey    = `${searchTerm}|${category}|${status}|${productCount}`;
+    // A chave inclui a assinatura dos produtos: alternar
+    // ativo/inativo, quantidade ou mínimo muda a assinatura e
+    // invalida o cache mesmo sem mudar busca/categoria/status
+    // nem a contagem (objetos cacheados ficavam com status velho).
+    const signature = window.productEdit
+        ? window.productEdit.productListSignature(products)
+        : String(products.length);
+    const filterKey = `${searchTerm}|${category}|${status}|${signature}`;
 
     if (filteredProductsCache && lastFilterParams === filterKey) {
         return sortProducts(filteredProductsCache);
@@ -814,13 +824,10 @@ window.estoque = (function() {
         if (category !== 'all' && p.categoria !== category) return false;
 
         if (status !== 'all') {
-            const minStock = p.minStock || 5;
-            switch (status) {
-                case 'critical': if (p.qtd !== 0)                       return false; break;
-                case 'low':      if (p.qtd === 0 || p.qtd > minStock)  return false; break;
-                case 'ok':       if (p.qtd <= minStock || p.qtd > minStock * 3) return false; break;
-                case 'excess':   if (p.qtd <= minStock * 3)             return false; break;
-            }
+            const matches = window.productEdit
+                ? window.productEdit.matchesStockStatus(p, status)
+                : true;
+            if (!matches) return false;
         }
 
         return true;
@@ -1063,6 +1070,7 @@ window.estoque = (function() {
         
         const updatedProduct = { ...product, qtd: newQty };
         window.state.updateProduct(product.id, updatedProduct);
+        invalidateFilterCache();
         
         recordMovement({
             productId: product.id,
@@ -1163,7 +1171,7 @@ window.estoque = (function() {
                             <strong>Estoque atual:</strong> ${product.qtd} ${product.unit || 'un'}
                         </div>
                         <div class="col-6">
-                            <strong>Estoque mínimo:</strong> ${product.minStock || 5} ${product.unit || 'un'}
+                            <strong>Estoque mínimo:</strong> ${minStockOf(product)} ${product.unit || 'un'}
                         </div>
                     </div>
                 </div>
@@ -1475,7 +1483,7 @@ window.estoque = (function() {
             suggested = eoq;
         } else {
             // Fallback: repõe até 2× o mínimo quando não há dados suficientes
-            const minStock = p.minStock || 5;
+            const minStock = minStockOf(p);
             suggested = Math.max(
                 Math.ceil(rop - p.qtd + avgDaily * (p.leadTime || 3)),
                 minStock * 2 - p.qtd
@@ -1538,7 +1546,7 @@ window.estoque = (function() {
                     <tr>
                         <td>${p.nome}</td>
                         <td>${p.qtd} ${p.unit || 'un'}</td>
-                        <td>${p.minStock || 5}</td>
+                        <td>${minStockOf(p)}</td>
                         <td>${p.rop}</td>
                         <td>${p.avgDaily.toFixed(2)}</td>
                         <td class="fw-bold text-success">${p.suggested}</td>
@@ -1621,7 +1629,7 @@ window.estoque = (function() {
         
         const criticalProducts = products.filter(p => p.qtd === 0);
         const lowStockProducts = products.filter(p => 
-            p.qtd > 0 && p.qtd <= (p.minStock || 5)
+            p.qtd > 0 && p.qtd <= minStockOf(p)
         );
         
         const alerts = {
@@ -1635,7 +1643,7 @@ window.estoque = (function() {
                 id: p.id,
                 nome: p.nome,
                 qtd: p.qtd,
-                minStock: p.minStock || 5
+                minStock: minStockOf(p)
             }))
         };
         
@@ -1850,7 +1858,7 @@ window.estoque = (function() {
             'Unidade': p.unit || 'UN',
             'Preço': window.utils.formatCurrency(p.preco),
             'Custo': p.cost ? window.utils.formatCurrency(p.cost) : '0,00',
-            'Estoque Mínimo': p.minStock || 5,
+            'Estoque Mínimo': minStockOf(p),
             'Valor em Estoque': window.utils.formatCurrency((p.cost || p.preco) * p.qtd),
             'Vendidos': p.sold || 0,
             'Receita Total': window.utils.formatCurrency((p.sold || 0) * p.preco),
@@ -2127,7 +2135,7 @@ ${barcodeArt}
                 <td class="${p.qtd === 0 ? 'text-danger' : 'text-warning'} fw-bold">
                     ${p.qtd} ${p.unit || 'un'}
                 </td>
-                <td>${p.minStock || 5} ${p.unit || 'un'}</td>
+                <td>${minStockOf(p)} ${p.unit || 'un'}</td>
                 <td>${p.rop}</td>
                 <td class="text-success fw-bold">${p.suggested} ${p.unit || 'un'}</td>
             </tr>
@@ -2159,7 +2167,7 @@ ${barcodeArt}
     
     function exportReplenishmentOrder(products) {
         const data = products.map(p => {
-            const minStock = p.minStock || 5;
+            const minStock = minStockOf(p);
             const suggested = Math.max(minStock * 2, minStock - p.qtd + 10);
             
             return {
@@ -2333,6 +2341,7 @@ ${barcodeArt}
 
         const nextActive = product.active === false;
         window.state.updateProduct(id, { active: nextActive });
+        invalidateFilterCache();
         window.utils.showToast(
             nextActive ? 'Produto reativado.' : 'Produto inativado.',
             'success');
@@ -2463,8 +2472,7 @@ ${barcodeArt}
         currentSort = 'nome';
         sortDirection = 'asc';
         
-        filteredProductsCache = null;
-        lastFilterParams = null;
+        invalidateFilterCache();
         
         filter();
         
@@ -2512,6 +2520,7 @@ ${barcodeArt}
         adjustStock,
         duplicateProduct,
         toggleActiveProduct,
+        invalidateFilterCache,
         viewHistory,
         viewMovementHistory,
         deleteProduct,
