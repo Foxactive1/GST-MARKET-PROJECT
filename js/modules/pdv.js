@@ -69,6 +69,14 @@ window.pdv = (function() {
     // Cache para performance
     let productsCache = [];
     let lastProductUpdate = null;
+    let lastProductsSignature = null;
+
+    // Produto inativo não é vendável; legado sem active é ativo.
+    function isSellable(product) {
+        return window.productEdit
+            ? window.productEdit.isSellable(product)
+            : !!product && product.active !== false;
+    }
     
     // ========================================
     // CONFIGURAÇÕES
@@ -168,11 +176,21 @@ window.pdv = (function() {
         const container = document.getElementById('view-pdv');
         const state = window.state.get();
         
-        // Atualiza cache de produtos
-        if (!lastProductUpdate || 
-            (Date.now() - lastProductUpdate) > 30000) {
-            productsCache = state.products.filter(p => p.qtd > 0 || CONFIG.allowNegativeStock);
+        // Atualiza cache de produtos: só vendáveis (inativo fora
+        // da listagem/busca/scanner) e invalida na hora quando a
+        // assinatura muda (ex.: inativação no estoque), sem
+        // esperar o TTL de 30s.
+        const signature = window.productEdit
+            ? window.productEdit.productListSignature(state.products)
+            : null;
+        if (!lastProductUpdate ||
+            (Date.now() - lastProductUpdate) > 30000 ||
+            signature !== lastProductsSignature) {
+            productsCache = state.products.filter(p =>
+                isSellable(p) &&
+                (p.qtd > 0 || CONFIG.allowNegativeStock));
             lastProductUpdate = Date.now();
+            lastProductsSignature = signature;
         }
         
         container.innerHTML = `
@@ -844,6 +862,14 @@ window.pdv = (function() {
             return;
         }
         
+        // Trava: inativo não entra no carrinho por nenhum caminho
+        // (grid, busca, scanner, favorito), mesmo com cache velho.
+        if (!isSellable(product)) {
+            playSound(220, 200);
+            window.utils.showToast('Produto inativo não pode ser vendido', 'warning');
+            return;
+        }
+
         // Verifica estoque
         if (!CONFIG.allowNegativeStock && product.qtd <= 0) {
             playSound(220, 200);
@@ -889,7 +915,12 @@ window.pdv = (function() {
         const product = window.state.getProducts().find(p => p.id === item.id);
         
         if (!product) return;
-        
+
+        if (!isSellable(product)) {
+            window.utils.showToast('Produto inativo não pode ser vendido', 'warning');
+            return;
+        }
+
         if (!CONFIG.allowNegativeStock && item.qty >= product.qtd) {
             window.utils.showToast('Estoque insuficiente', 'warning');
             return;
@@ -1427,6 +1458,19 @@ window.pdv = (function() {
     }
     
     function finalizeSale(paymentData) {
+        // Produto inativado com item já no carrinho não finaliza.
+        const inactiveItem = cart.find(item => {
+            const product = window.state.getProducts()
+                .find(p => p.id === item.id);
+            return product && !isSellable(product);
+        });
+        if (inactiveItem) {
+            window.utils.showToast(
+                `Produto inativo no carrinho: ${inactiveItem.nome}. ` +
+                'Remova o item para finalizar.', 'warning');
+            return;
+        }
+
         const total = calculateSubtotal() - calculateTotalDiscount();
         
         const sale = {

@@ -32,7 +32,7 @@
 // CONFIGURAÇÃO
 // ============================================================================
 
-const CACHE_VERSION = 'v1.0.10'; // Etapas 1-3 + usuários sobre a main com dashboard admin dark
+const CACHE_VERSION = 'v1.0.12'; // Estoque/PDV: inativo fora da venda, cache e limiar zero
 
 const CACHE_PREFIX = 'gst-';
 
@@ -84,6 +84,7 @@ const STATIC_ASSETS = [
   `${BASE}js/init.js`,
 
   // Componentes
+  `${BASE}js/modules/product-edit.js`,
   `${BASE}js/components/modals.js`,
 
   // Autenticação
