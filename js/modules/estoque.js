@@ -1111,37 +1111,160 @@ window.estoque = (function() {
     // HISTÓRICO DE MOVIMENTAÇÕES
     // ========================================
     
+    const MOVEMENT_QUEUE_KEY = 'gst-stock-movements-pending';
+    let movementSyncInFlight = false;
+
+    function readPendingMovements() {
+        try {
+            const value = JSON.parse(localStorage.getItem(MOVEMENT_QUEUE_KEY) || '[]');
+            return Array.isArray(value) ? value : [];
+        } catch (error) {
+            console.error('Fila de movimentações inválida; preservando o histórico local.', error);
+            return [];
+        }
+    }
+
+    function writePendingMovements(queue) {
+        try {
+            localStorage.setItem(MOVEMENT_QUEUE_KEY, JSON.stringify(queue));
+            return true;
+        } catch (error) {
+            console.error('Não foi possível persistir a fila de movimentações.', error);
+            return false;
+        }
+    }
+
+    function normalizeMovementType(type) {
+        const types = {
+            add: 'entrada', remove: 'saida', adjust: 'ajuste',
+            return: 'devolucao', loss: 'perda',
+            entrada: 'entrada', saida: 'saida', ajuste: 'ajuste',
+            devolucao: 'devolucao', perda: 'perda'
+        };
+        return types[String(type || '').toLowerCase()] || 'ajuste';
+    }
+
     function recordMovement(movement) {
         try {
+            const entry = {
+                ...movement,
+                id: movement.id || (window.crypto?.randomUUID
+                    ? window.crypto.randomUUID()
+                    : 'stock-' + Date.now() + '-' + Math.random().toString(36).slice(2, 12))
+            };
             const history = getMovementHistory();
-            history.push(movement);
-            if (history.length > 1000) {
-                history.splice(0, history.length - 1000);
-            }
+            history.push(entry);
+            if (history.length > 1000) history.splice(0, history.length - 1000);
             localStorage.setItem('stock-movements', JSON.stringify(history));
+
+            // Ledger separado do saldo: o backend não altera Product.qtd.
+            const queue = readPendingMovements();
+            if (!queue.some(item => item.id === entry.id)) {
+                queue.push(entry);
+                writePendingMovements(queue);
+            }
+            syncStockMovements();
         } catch (error) {
             console.error('Erro ao registrar movimentação:', error);
         }
     }
-    
+
     function getMovementHistory(productId = null) {
         try {
             const history = JSON.parse(localStorage.getItem('stock-movements') || '[]');
-            if (productId) {
-                return history.filter(m => m.productId === productId);
-            }
-            return history;
+            if (productId) return history.filter(m => m.productId === productId);
+            return Array.isArray(history) ? history : [];
         } catch (error) {
             console.error('Erro ao carregar histórico:', error);
             return [];
         }
     }
-    
+
+    async function syncStockMovements() {
+        if (movementSyncInFlight || !window.gstApi?.isConfigured?.()) return;
+        const status = window.gstApi.getSyncStatus?.();
+        if (!status?.authenticated) return;
+
+        movementSyncInFlight = true;
+        try {
+            let queue = readPendingMovements();
+            while (queue.length) {
+                const movement = queue[0];
+                const payload = {
+                    id: movement.id,
+                    productId: movement.productId,
+                    productName: movement.productName,
+                    type: normalizeMovementType(movement.type),
+                    quantity: movement.quantity,
+                    unitCost: movement.unitCost ?? null,
+                    reason: movement.reason || null,
+                    reference: movement.reference || null,
+                    date: movement.date || new Date().toISOString(),
+                    oldStock: movement.oldStock,
+                    newStock: movement.newStock
+                };
+                try {
+                    await window.gstApi.request('/stock-movements', {
+                        method: 'POST',
+                        body: JSON.stringify(payload),
+                        timeoutMs: 20000
+                    });
+                } catch (error) {
+                    console.warn('[Estoque] Movimentação mantida na fila:', {
+                        id: movement.id,
+                        status: error.status ?? null,
+                        code: error.code ?? null
+                    });
+                    break;
+                }
+                // Releia a fila: outra movimentação pode ter sido criada
+                // enquanto a requisição estava em voo.
+                queue = readPendingMovements().filter(item => item.id !== movement.id);
+                if (!writePendingMovements(queue)) break;
+            }
+
+            // Mescla ledger remoto por ID sem descartar histórico local legado.
+            const remoteItems = [];
+            let offset = 0;
+            let total = 0;
+            do {
+                const result = await window.gstApi.request(
+                    '/stock-movements?limit=200&offset=' + offset
+                );
+                const items = Array.isArray(result?.items) ? result.items : [];
+                remoteItems.push(...items);
+                total = Number(result?.total) || items.length;
+                offset += items.length;
+                if (!items.length || offset >= total || offset >= 5000) break;
+            } while (true);
+
+            if (remoteItems.length) {
+                const local = getMovementHistory();
+                const byId = new Map(local.filter(item => item.id).map(item => [item.id, item]));
+                remoteItems.forEach(item => {
+                    if (item.id && !byId.has(item.id)) byId.set(item.id, item);
+                });
+                const legacy = local.filter(item => !item.id);
+                const merged = [...legacy, ...byId.values()]
+                    .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+                localStorage.setItem('stock-movements', JSON.stringify(merged.slice(-1000)));
+            }
+        } catch (error) {
+            console.warn('[Estoque] Sincronização do histórico adiada:', error.message);
+        } finally {
+            movementSyncInFlight = false;
+        }
+    }
+
     function loadMovementHistory() {
         const history = getMovementHistory();
         console.log(`Histórico de movimentações carregado: ${history.length} registros`);
+        syncStockMovements();
     }
-    
+
+    window.addEventListener('online', syncStockMovements);
+    window.addEventListener('gst:authenticated', syncStockMovements);
+
     function viewHistory(productId) {
         if (!checkDependencies()) return;
         

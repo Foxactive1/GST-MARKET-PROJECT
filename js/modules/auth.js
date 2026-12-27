@@ -75,6 +75,7 @@ window.auth = (function() {
         }
         try {
             await window.gstApi.restoreState();
+            window.dispatchEvent(new CustomEvent('gst:authenticated'));
         } catch (error) {
             storage.removeItem(AUTH_KEY);
             window.gstApi.clearSession();
@@ -117,6 +118,7 @@ window.auth = (function() {
                 return true;
             }
             await window.gstApi.restoreState();
+            window.dispatchEvent(new CustomEvent('gst:authenticated'));
             return true;
         } catch (error) {
             if (!error.status && mustChangePassword()) {
