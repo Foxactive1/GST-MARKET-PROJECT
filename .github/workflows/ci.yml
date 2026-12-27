@@ -59,6 +59,7 @@ jobs:
       - name: Run frontend logic harnesses
         run: |
           node tests-js/estoque-edit-harness.js
+          node tests-js/stock-movement-sync-harness.js
 
       - name: Validate JSON configuration
         run: |
