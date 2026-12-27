@@ -1217,7 +1217,9 @@ window.estoque = (function() {
                     });
                     break;
                 }
-                queue = queue.filter(item => item.id !== movement.id);
+                // Releia a fila: outra movimentação pode ter sido criada
+                // enquanto a requisição estava em voo.
+                queue = readPendingMovements().filter(item => item.id !== movement.id);
                 if (!writePendingMovements(queue)) break;
             }
 
