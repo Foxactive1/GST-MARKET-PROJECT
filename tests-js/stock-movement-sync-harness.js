@@ -9,6 +9,7 @@ const values = new Map();
 const listeners = {};
 const calls = [];
 let failFirstPost = true;
+let snapshotDirty = true;
 let product = {
   id: 'product-1', nome: 'Arroz 5kg', qtd: 10,
   unit: 'UN', minStock: 0, code: '7891001'
@@ -48,7 +49,7 @@ const windowObj = {
   gstApi: {
     configured: false,
     isConfigured() { return this.configured; },
-    getSyncStatus() { return { authenticated: true }; },
+    getSyncStatus() { return { authenticated: true, dirty: snapshotDirty, conflict: false }; },
     async request(url, options = {}) {
       calls.push({ url, options });
       if (url === '/stock-movements' && options.method === 'POST') {
@@ -127,8 +128,19 @@ async function flush() {
 
   await flush();
   let queue = JSON.parse(localStorage.getItem('gst-stock-movements-pending') || '[]');
-  assert.strictEqual(queue.length, 1, 'falha de rede não pode apagar evento pendente');
+  assert.strictEqual(queue.length, 1, 'evento deve aguardar o snapshot relacional');
+  assert.strictEqual(
+    calls.filter(call => call.options.method === 'POST').length,
+    0,
+    'ledger não pode ser enviado enquanto snapshot estiver dirty'
+  );
   const firstId = queue[0].id;
+
+  // Simula o ACK do PUT /sync/snapshot: a API limpa dirty e emite o evento.
+  snapshotDirty = false;
+  await listeners['gst:snapshot-synced']();
+  queue = JSON.parse(localStorage.getItem('gst-stock-movements-pending') || '[]');
+  assert.strictEqual(queue.length, 1, 'falha de rede após ACK mantém evento pendente');
 
   await listeners.online();
   queue = JSON.parse(localStorage.getItem('gst-stock-movements-pending') || '[]');
@@ -145,7 +157,7 @@ async function flush() {
 
   const merged = JSON.parse(localStorage.getItem('stock-movements') || '[]');
   assert.strictEqual(merged.length, 1, 'mesclagem remota não deve duplicar evento');
-  console.log('HARNESS STOCK-MOVEMENT-SYNC: retry, ACK, idempotência e saldo append-only OK');
+  console.log('HARNESS STOCK-MOVEMENT-SYNC: snapshot ACK, retry, idempotência e saldo append-only OK');
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

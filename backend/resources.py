@@ -506,6 +506,38 @@ def delete_supplier(sid):
 _STOCK_MOVEMENT_TYPES = {"entrada", "saida", "ajuste", "devolucao", "perda"}
 
 
+def _stock_movement_matches(existing, product, movement_type,
+                              quantity, unit_cost, reason, reference,
+                              occurred_at, raw_data):
+    """Return True only when an idempotent retry repeats the same event."""
+    try:
+        stored_date = existing.occurred_at
+        if stored_date.tzinfo is None:
+            stored_date = stored_date.replace(tzinfo=timezone.utc)
+        else:
+            stored_date = stored_date.astimezone(timezone.utc)
+        expected_date = occurred_at.astimezone(timezone.utc)
+        return (
+            existing.product_id == product.id
+            and existing.movement_type == movement_type
+            and Decimal(str(existing.quantity)) == quantity
+            and (
+                (existing.unit_cost is None and unit_cost is None)
+                or (
+                    existing.unit_cost is not None
+                    and unit_cost is not None
+                    and Decimal(str(existing.unit_cost)) == unit_cost
+                )
+            )
+            and existing.reason == reason
+            and existing.reference == reference
+            and stored_date == expected_date
+            and (existing.raw_data or {}) == raw_data
+        )
+    except (AttributeError, InvalidOperation, TypeError, ValueError):
+        return False
+
+
 def _serialize_stock_movement(movement):
     raw = movement.raw_data if isinstance(movement.raw_data, dict) else {}
     return {
@@ -587,14 +619,6 @@ def create_stock_movement():
     if not product:
         return jsonify(error="Produto não encontrado nesta loja."), 404
 
-    # The primary key is global. A repeated ID in the same tenant is an
-    # idempotent retry; the same ID owned by another tenant is a conflict.
-    existing = db.session.get(StockMovement, movement_id)
-    if existing:
-        if existing.store_id != user.store_id:
-            return jsonify(error="Identificador de movimentação já utilizado."), 409
-        return jsonify(item=_serialize_stock_movement(existing)), 200
-
     raw_data = {
         "product_external_id": product_external_id,
         "product_name": str(body.get("productName") or product.nome)[:200],
@@ -608,6 +632,22 @@ def create_stock_movement():
                 raw_data[target] = float(value)
             except (InvalidOperation, TypeError, ValueError):
                 return jsonify(error=f"Campo {source} inválido."), 400
+
+    # A PK global funciona como chave de idempotência: o retry só é aceito
+    # quando repete o mesmo evento. Reutilização do ID com outro conteúdo
+    # é conflito explícito, não um ACK silencioso do evento anterior.
+    existing = db.session.get(StockMovement, movement_id)
+    if existing:
+        if existing.store_id != user.store_id:
+            return jsonify(error="Identificador de movimentação já utilizado.",
+                           code="IDEMPOTENCY_CONFLICT"), 409
+        if not _stock_movement_matches(
+                existing, product, movement_type, quantity, unit_cost,
+                reason, reference, occurred_at, raw_data):
+            return jsonify(
+                error="O ID da movimentação já foi utilizado com outro conteúdo.",
+                code="IDEMPOTENCY_CONFLICT"), 409
+        return jsonify(item=_serialize_stock_movement(existing)), 200
 
     movement = StockMovement(
         id=movement_id,
@@ -631,9 +671,16 @@ def create_stock_movement():
         # when it belongs to this tenant; never disclose another tenant row.
         existing = db.session.get(StockMovement, movement_id)
         if existing and existing.store_id == user.store_id:
-            return jsonify(item=_serialize_stock_movement(existing)), 200
+            if _stock_movement_matches(
+                    existing, product, movement_type, quantity, unit_cost,
+                    reason, reference, occurred_at, raw_data):
+                return jsonify(item=_serialize_stock_movement(existing)), 200
+            return jsonify(
+                error="O ID da movimentação já foi utilizado com outro conteúdo.",
+                code="IDEMPOTENCY_CONFLICT"), 409
         if existing:
-            return jsonify(error="Identificador de movimentação já utilizado."), 409
+            return jsonify(error="Identificador de movimentação já utilizado.",
+                           code="IDEMPOTENCY_CONFLICT"), 409
         raise
     return jsonify(item=_serialize_stock_movement(movement)), 201
 
