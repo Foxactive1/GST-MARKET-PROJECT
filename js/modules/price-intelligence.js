@@ -158,7 +158,7 @@ window.priceIntelligence = (function () {
         container.innerHTML = `
             <div class="fade-in">
                 <!-- Header -->
-                <div class="d-flex justify-content-between align-items-center mb-4">
+                <div class="d-flex justify-content-between align-items-center mb-4 price-intel-header">
                     <div>
                         <h2 class="mb-1">
                             <i class="bi bi-graph-up-arrow text-primary"></i>
@@ -168,11 +168,11 @@ window.priceIntelligence = (function () {
                             Pesquise preços da concorrência, compare e otimize sua precificação
                         </p>
                     </div>
-                    <div>
+                    <div class="price-intel-actions">
                         <button class="btn btn-outline-secondary" onclick="window.priceIntelligence.exportHistory()">
                             <i class="bi bi-download"></i> Exportar Histórico
                         </button>
-                        <button class="btn btn-outline-danger ms-2" onclick="window.priceIntelligence.clearHistory()">
+                        <button class="btn btn-outline-danger" onclick="window.priceIntelligence.clearHistory()">
                             <i class="bi bi-trash"></i> Limpar Histórico
                         </button>
                     </div>
@@ -233,16 +233,17 @@ window.priceIntelligence = (function () {
 
                 <!-- Área de Análise e Gráficos (aparece ao comparar/analisar) -->
                 <div class="card-modern mt-4" id="analysis-card" style="display: none;">
-                    <h5 class="card-title mb-3">
+                    <h5 class="card-title mb-1">
                         <i class="bi bi-bar-chart-steps"></i> Análise de Preços
                     </h5>
+                    <p class="text-muted small mb-3" id="analysis-context"></p>
                     <!-- Aviso exibido quando não há histórico suficiente para média -->
                     <div class="alert alert-warning d-none" id="analysis-no-history">
                         <i class="bi bi-exclamation-circle"></i>
                         Ainda há poucos registros para formar um histórico. A sugestão usa a cotação escolhida e respeita o custo cadastrado quando disponível.
                     </div>
                     <div class="row g-4">
-                        <div class="col-md-6">
+                        <div class="col-12 col-lg-6 price-analysis-metrics">
                             <div class="metric-card">
                                 <div class="metric-label">Nosso Preço</div>
                                 <div class="metric-value" id="analysis-our-price">R$ 0,00</div>
@@ -256,15 +257,15 @@ window.priceIntelligence = (function () {
                                 <div class="metric-value text-success" id="analysis-suggested">R$ 0,00</div>
                             </div>
                         </div>
-                        <div class="col-md-6">
-                            <div style="height: 250px;">
+                        <div class="col-12 col-lg-6">
+                            <div class="price-chart-wrap">
                                 <canvas id="comparisonChart"></canvas>
                             </div>
                         </div>
                     </div>
                     <div class="row mt-4">
                         <div class="col-12">
-                            <div style="height: 250px;">
+                            <div class="price-chart-wrap">
                                 <canvas id="trendChart"></canvas>
                             </div>
                         </div>
@@ -276,9 +277,9 @@ window.priceIntelligence = (function () {
                     <h5 class="card-title mb-3">
                         <i class="bi bi-clock-history"></i> Histórico de Preços Pesquisados
                     </h5>
-                    <div class="table-responsive" style="max-height: 400px; overflow-y: auto;">
-                        <table class="table-modern">
-                            <thead style="position: sticky; top: 0; background: var(--bs-body-bg);">
+                    <div class="table-responsive price-history-scroll">
+                        <table class="table-modern price-history-table">
+                            <thead>
                                 <tr>
                                     <th>Produto</th>
                                     <th>Preço</th>
@@ -475,6 +476,7 @@ window.priceIntelligence = (function () {
                 : `Falha ao pesquisar: ${error.message || 'erro desconhecido'}`;
 
             window.utils.showToast(msg, 'danger');
+            hideAnalysis();
 
             if (resultsBody) {
                 resultsBody.innerHTML = `
@@ -516,6 +518,20 @@ window.priceIntelligence = (function () {
         window.utils?.showToast?.(data.warning, 'warning');
     }
 
+    /**
+     * Esconde a análise de uma comparação anterior. Sem isso, uma busca
+     * nova sem resultados (ou com erro) mantinha números antigos na tela
+     * como se fossem da busca atual.
+     */
+    function hideAnalysis() {
+        const analysisCard = document.getElementById('analysis-card');
+        if (analysisCard) analysisCard.style.display = 'none';
+        ['comparison', 'trend'].forEach(key => {
+            try { charts[key]?.destroy(); } catch (e) {}
+            delete charts[key];
+        });
+    }
+
     // ========================================
     // RENDERIZAÇÃO DOS RESULTADOS
     // ========================================
@@ -531,6 +547,7 @@ window.priceIntelligence = (function () {
                 </td></tr>
             `;
             if (resultsCount) resultsCount.textContent = '0';
+            hideAnalysis();
             return;
         }
 
@@ -629,6 +646,13 @@ window.priceIntelligence = (function () {
         const analysisCard = document.getElementById('analysis-card');
         if (!analysisCard) return;
         analysisCard.style.display = 'block';
+        const contextEl = document.getElementById('analysis-context');
+        if (contextEl) {
+            const quoteName = marketItem?.title || marketItem?.productName || '';
+            contextEl.textContent = quoteName
+                ? `Produto: ${product.nome || ''} · cotação comparada: ${quoteName}`
+                : `Produto: ${product.nome || ''}`;
+        }
         const ourPrice = Number(product.preco) || 0;
         document.getElementById('analysis-our-price').textContent =
             `R$ ${window.utils.formatCurrency(ourPrice)}`;

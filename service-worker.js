@@ -1,4 +1,3 @@
-
 /**
  * ============================================================================
  * SERVICE WORKER — GST MARKET PRO
@@ -32,7 +31,7 @@
 // CONFIGURAÇÃO
 // ============================================================================
 
-const CACHE_VERSION = 'v1.0.15'; // Coleta de Campo no menu Gestão (mobile/desktop/paleta)
+const CACHE_VERSION = 'v1.0.16'; // Layout responsivo da Inteligência de Preços
 
 const CACHE_PREFIX = 'gst-';
 
