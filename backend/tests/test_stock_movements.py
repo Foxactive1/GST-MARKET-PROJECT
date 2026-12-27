@@ -79,6 +79,53 @@ class StockMovementsTestCase(unittest.TestCase):
         with self.app.app_context():
             self.assertEqual(StockMovement.query.count(), 1)
 
+    def test_same_id_with_different_payload_is_conflict(self):
+        first = self.client.post(
+            "/api/stock-movements", headers=self.headers, json=self._payload())
+        changed = self.client.post(
+            "/api/stock-movements", headers=self.headers,
+            json=self._payload(quantity=9))
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(changed.status_code, 409)
+        self.assertEqual(changed.get_json()["code"], "IDEMPOTENCY_CONFLICT")
+        with self.app.app_context():
+            self.assertEqual(StockMovement.query.count(), 1)
+
+    def test_new_product_snapshot_is_committed_before_ledger_acceptance(self):
+        snapshot = {
+            "products": [{
+                "id": "product-created-offline",
+                "nome": "Produto criado offline",
+                "preco": 12.5,
+                "cost": 7.0,
+                "qtd": 4,
+                "code": "OFFLINE-001",
+            }],
+        }
+        synced = self.client.put(
+            "/api/sync/snapshot", headers=self.headers,
+            json={"state": snapshot, "version": 0})
+        self.assertEqual(synced.status_code, 200, synced.get_json())
+        self.assertEqual(synced.get_json()["relational"]["products"], 1)
+
+        movement = self.client.post(
+            "/api/stock-movements", headers=self.headers,
+            json={
+                "id": "movement-after-snapshot",
+                "productId": "product-created-offline",
+                "type": "entrada",
+                "quantity": 2,
+                "oldStock": 4,
+                "newStock": 6,
+            })
+        self.assertEqual(movement.status_code, 201, movement.get_json())
+        with self.app.app_context():
+            product = Product.query.filter_by(
+                store_id=self.store_id,
+                external_id="product-created-offline").one()
+            self.assertEqual(float(product.qtd), 4.0)
+            self.assertEqual(StockMovement.query.count(), 1)
+
     def test_other_tenant_cannot_read_or_reuse_movement_id(self):
         created = self.client.post("/api/stock-movements",
                                    headers=self.headers, json=self._payload())
