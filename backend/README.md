@@ -27,6 +27,8 @@ O serviço também aplica essa migração automaticamente ao iniciar. O script S
 
 ## Publicação
 
+> **Atenção à produção:** o startup do Render executa `flask --app backend.wsgi:app db upgrade`. Antes de publicar commits que incluam migrações, faça backup externo verificável, confirme a branch/database Neon de destino e registre a revisão atual com `flask --app backend.wsgi:app db current`. Após o deploy, confira `db current`, `GET /api/health` e os fluxos de sincronização com contas de homologação. Não execute `db downgrade` como rollback improvisado; restaure seguindo um plano testado.
+
 1. Publique o serviço web deste repositório no Render usando o `render.yaml`.
 2. Configure `DATABASE_URL` com a URL pooled do Neon e `CORS_ORIGINS` com a origem exata da PWA (sem barra final). O `render.yaml` define `APP_ENV=production`; Render gera `SECRET_KEY` e `JWT_SECRET_KEY`. A API falha na inicialização se banco, chaves ou CORS não estiverem configurados. A busca de preços usa a rota autenticada `/api/price-search`, mas consulta o catálogo público do Mercado Livre sem OAuth e sem token global. Não configure `MERCADOLIBRE_ACCESS_TOKEN` para pesquisa pública; a autenticação OAuth de vendedor não é necessária para comparação de preços públicos.
 3. O comando de inicialização do Render aplica as migrações versionadas antes de iniciar a API.
@@ -41,8 +43,9 @@ O health check em `/api/health` confirma que a API consegue consultar o Neon. O 
 - `GET /api/auth/me` — valida o token.
 - `POST /api/auth/change-password` — troca a própria senha (`current_password` + `new_password`, mínimo 12). Enquanto `must_change_password`, só esta rota e `/api/auth/me` respondem; as demais dão 403 `MUST_CHANGE_PASSWORD`.
 - `GET/POST /api/admin/users`, `PATCH /api/admin/users/<id>`, `POST /api/admin/users/<id>/reset-password` — gestão de usuários da própria loja (admin): criar/redefinir gera senha temporária mostrada uma vez, com troca obrigatória no primeiro login.
-- `GET /api/state` — obtém o estado central e sua versão.
-- `PUT /api/state` — envia `{ "state": { ... }, "version": 0 }`; nova gravação exige a versão devolvida pela leitura.
+- `GET /api/state` — leitura do snapshot remoto e sua versão; permanece disponível para bootstrap/compatibilidade.
+- `PUT /api/state` — **descontinuado (HTTP 410 Gone)**. Não use para escrita: a rota antiga gravava somente JSON e podia divergir das tabelas relacionais.
+- `PUT /api/sync/snapshot` — contrato oficial de escrita/sincronização. Exige JWT, aplica o snapshot nas tabelas relacionais em uma transação, usa controle otimista de versão, mantém o backup JSON e registra histórico versionado. Também processa `deletions` como tombstones/soft-delete e devolve `deletions_applied`, `deletions_rejected` e `tombstoned_skipped`.
 - `GET /api/health` — verificação da conexão ao banco.
 - `GET /api/prices/history?limit=200` — consulta o histórico relacional da loja autenticada (admin).
 - `POST /api/prices/history` — grava uma cotação ou lote `{ \"items\": [...] }`; IDs repetidos são ignorados.
