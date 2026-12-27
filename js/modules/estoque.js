@@ -1184,6 +1184,9 @@ window.estoque = (function() {
         if (movementSyncInFlight || !window.gstApi?.isConfigured?.()) return;
         const status = window.gstApi.getSyncStatus?.();
         if (!status?.authenticated) return;
+        // O produto pode existir apenas no estado local enquanto o snapshot
+        // ainda está em trânsito. Não envie o ledger antes do ACK relacional.
+        if (status.dirty || status.conflict) return;
 
         movementSyncInFlight = true;
         try {
@@ -1264,6 +1267,7 @@ window.estoque = (function() {
 
     window.addEventListener('online', syncStockMovements);
     window.addEventListener('gst:authenticated', syncStockMovements);
+    window.addEventListener('gst:snapshot-synced', syncStockMovements);
 
     function viewHistory(productId) {
         if (!checkDependencies()) return;
