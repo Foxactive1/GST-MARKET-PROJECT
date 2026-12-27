@@ -125,5 +125,3 @@ class StockMovementsTestCase(unittest.TestCase):
         self.assertEqual(response.get_json()["items"][0]["id"], "movement-1")
 
 
-if __await__ in globals():
-    pass
