@@ -28,17 +28,19 @@ O serviço também aplica essa migração automaticamente ao iniciar. O script S
 ## Publicação
 
 1. Publique o serviço web deste repositório no Render usando o `render.yaml`.
-2. Configure `DATABASE_URL` com a URL pooled do Neon e `CORS_ORIGINS` com a origem exata da PWA (sem barra final). O `render.yaml` define `APP_ENV=production`; Render gera `SECRET_KEY` e `JWT_SECRET_KEY`. A API falha na inicialização se banco, chaves ou CORS não estiverem configurados. A busca de preços usa a rota autenticada `/api/price-search`; se a API do Mercado Livre exigir credencial para sua aplicação, configure `MERCADOLIBRE_ACCESS_TOKEN` como variável secreta.
+2. Configure `DATABASE_URL` com a URL pooled do Neon e `CORS_ORIGINS` com a origem exata da PWA (sem barra final). O `render.yaml` define `APP_ENV=production`; Render gera `SECRET_KEY` e `JWT_SECRET_KEY`. A API falha na inicialização se banco, chaves ou CORS não estiverem configurados. A busca de preços usa a rota autenticada `/api/price-search`, mas consulta o catálogo público do Mercado Livre sem OAuth e sem token global. Não configure `MERCADOLIBRE_ACCESS_TOKEN` para pesquisa pública; a autenticação OAuth de vendedor não é necessária para comparação de preços públicos.
 3. O comando de inicialização do Render aplica as migrações versionadas antes de iniciar a API.
-4. Crie o primeiro usuário no shell do serviço: `flask --app backend.wsgi:app create-admin`. Use `create-user` para cadastrar operadores/admins adicionais.
+4. Crie o primeiro usuário no shell do serviço: `flask --app backend.wsgi:app create-admin`. Use `create-user --store "Nome da Loja"` para cadastrar operadores/admins adicionais na loja certa, `create-store` para uma loja adicional (o login `admin` pode se repetir entre lojas) e `reset-password --store "Nome da Loja" --username login` como saída de emergência. No dia a dia, a gestão é pela tela **Usuários** da PWA (admin). Ver `LEIA-ME-USUARIOS.md` na raiz.
 5. Copie a URL HTTPS do serviço para `GST_API_BASE_URL` em `js/api-config.js` e publique novamente o frontend. Essa configuração também é necessária para a pesquisa de preços, que passa pelo backend.
 
 O health check em `/api/health` confirma que a API consegue consultar o Neon. O login exige `GST_API_BASE_URL` configurada e uma conta cadastrada no backend. Não existem credenciais padrão ou autenticação fictícia no frontend. Se a API estiver indisponível temporariamente, uma sessão JWT previamente validada pode continuar acessando a cópia local; operações remotas permanecem pendentes até a conexão voltar.
 
 ## API
 
-- `POST /api/auth/login` — recebe `{ "username": "...", "password": "..." }`; devolve JWT e usuário.
+- `POST /api/auth/login` — recebe `{ "username": "...", "password": "...", "store": "Nome da Loja (opcional)" }`; devolve JWT e usuário (com `must_change_password`/`last_login`). Mesmo username em mais de uma loja: a senha desambigua; mesma senha nas duas pede a loja (409 `STORE_REQUIRED`). Rate limit: 5 falhas/15 min por usuário+loja e 20 por IP, bloqueio de 15 min (429).
 - `GET /api/auth/me` — valida o token.
+- `POST /api/auth/change-password` — troca a própria senha (`current_password` + `new_password`, mínimo 12). Enquanto `must_change_password`, só esta rota e `/api/auth/me` respondem; as demais dão 403 `MUST_CHANGE_PASSWORD`.
+- `GET/POST /api/admin/users`, `PATCH /api/admin/users/<id>`, `POST /api/admin/users/<id>/reset-password` — gestão de usuários da própria loja (admin): criar/redefinir gera senha temporária mostrada uma vez, com troca obrigatória no primeiro login.
 - `GET /api/state` — obtém o estado central e sua versão.
 - `PUT /api/state` — envia `{ "state": { ... }, "version": 0 }`; nova gravação exige a versão devolvida pela leitura.
 - `GET /api/health` — verificação da conexão ao banco.
@@ -128,3 +130,12 @@ A PWA continua usando `store_state` para preservar a compatibilidade e o funcion
 - A gravação inicial do snapshot bloqueia a linha da loja no PostgreSQL para serializar primeiras gravações concorrentes.
 - O endpoint legado `/api/state` ainda recebe um snapshot integral. Portanto, a autorização fina por módulo/operação ainda depende da migração para endpoints transacionais por domínio. Não exponha o backend a perfis não confiáveis até essa migração.
 - O arquivo `clientes.csv` contém apenas fixtures sintéticas, sem CPF ou telefone reais.
+
+
+### Integração de pesquisa pública com Mercado Livre
+
+O escopo atual do GST Market é exclusivamente pesquisar e comparar preços públicos do catálogo. Para esse caso, a API `/sites/MLB/search` é consultada sem OAuth de vendedor. O JWT do GST Market continua protegendo o endpoint interno `/api/price-search`; ele não é enviado ao Mercado Livre. A aplicação não armazena `client_secret`, `access_token` ou `refresh_token`, pois não há autorização de conta de vendedor nesta funcionalidade.
+
+As cotações que o usuário decidir registrar são persistidas em `price_history`, vinculadas a `store_id`, por `POST /api/prices/history`. O histórico é consultado e gerenciado pelos endpoints autenticados da própria loja. Isso fornece persistência de preços sem armazenar credenciais OAuth desnecessárias.
+
+Se futuramente o produto precisar acessar recursos privados de uma conta (por exemplo, dados privados de anúncios de um vendedor), será necessário um escopo novo: Authorization Code, `state` anti-CSRF, `read` e `offline_access` apenas se houver renovação em segundo plano, criptografia dos tokens em repouso e migração própria. Não habilite `write` para o escopo atual.

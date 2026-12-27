@@ -32,7 +32,7 @@
 // CONFIGURAÇÃO
 // ============================================================================
 
-const CACHE_VERSION = 'v1.0.7';
+const CACHE_VERSION = 'v1.0.10'; // Etapas 1-3 + usuários sobre a main com dashboard admin dark
 
 const CACHE_PREFIX = 'gst-';
 
@@ -70,6 +70,7 @@ const STATIC_ASSETS = [
   // CSS
   `${BASE}css/style.css`,
   `${BASE}css/interface-polish.css`,
+  `${BASE}css/admin-dark.css`,
 
   // Núcleo JavaScript
   `${BASE}js/idb-store.js`,
@@ -90,6 +91,7 @@ const STATIC_ASSETS = [
 
   // Módulos
   `${BASE}js/modules/dashboard.js`,
+  `${BASE}js/modules/admin-dashboard.js`,
   `${BASE}js/modules/pdv.js`,
   `${BASE}js/modules/estoque.js`,
   `${BASE}js/modules/clientes.js`,
@@ -97,6 +99,7 @@ const STATIC_ASSETS = [
   `${BASE}js/modules/relatorios.js`,
   `${BASE}js/modules/fidelidade.js`,
   `${BASE}js/modules/pedidos.js`,
+  `${BASE}js/modules/users.js`,
   `${BASE}js/modules/price-intelligence.js`,
   `${BASE}js/modules/price-monitor.js`,
   `${BASE}js/modules/price-survey.js`,

@@ -124,6 +124,8 @@ window.pedidos = (function () {
             if (dep.state && typeof dep.state.deletePedido === 'function') {
                 return dep.state.deletePedido(id);
             }
+            // Fallback sem state: tombstone direto na fila do sync.
+            window.gstApi?.queueDeletion?.('purchase_order', id);
             const list = this.getPedidos().filter(p => p.id !== id);
             localStorage.setItem(this._key, JSON.stringify(list));
             return true;

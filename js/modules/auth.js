@@ -12,6 +12,7 @@
  */
 window.auth = (function() {
     const AUTH_KEY = 'supermercado_auth';
+    const LOGIN_STORE_KEY = 'gst_login_store';
 
     function isAuthenticated() {
         const authData = localStorage.getItem(AUTH_KEY) || sessionStorage.getItem(AUTH_KEY);
@@ -36,11 +37,26 @@ window.auth = (function() {
         }
     }
 
-    async function login(username, password, rememberMe = false) {
+    function mustChangePassword() {
+        return !!getUser()?.must_change_password;
+    }
+
+    function updateStoredUser(user) {
+        const storage = localStorage.getItem(AUTH_KEY) ? localStorage : sessionStorage;
+        const raw = storage.getItem(AUTH_KEY);
+        if (!raw) return;
+        try {
+            const authData = JSON.parse(raw);
+            authData.user = user;
+            storage.setItem(AUTH_KEY, JSON.stringify(authData));
+        } catch { /* sessão ilegível: próximo login resolve */ }
+    }
+
+    async function login(username, password, rememberMe = false, store = '') {
         if (!window.gstApi?.isConfigured()) {
             throw new Error('API não configurada. Configure GST_API_BASE_URL para habilitar o acesso seguro.');
         }
-        const result = await window.gstApi.login(username, password);
+        const result = await window.gstApi.login(username, password, store);
         if (!result?.access_token || !result?.user) {
             throw new Error('A API retornou uma resposta de autenticação inválida.');
         }
@@ -51,6 +67,12 @@ window.auth = (function() {
         // localStorage prevaleça sobre o novo login em sessionStorage.
         (rememberMe ? sessionStorage : localStorage).removeItem(AUTH_KEY);
         storage.setItem(AUTH_KEY, JSON.stringify(authData));
+        if (user.must_change_password) {
+            // Senha temporária: o backend bloqueia sync/estado até a
+            // troca (403 MUST_CHANGE_PASSWORD), então nem tenta
+            // restaurar o estado agora.
+            return { success: true, user, mustChangePassword: true };
+        }
         try {
             await window.gstApi.restoreState();
         } catch (error) {
@@ -59,6 +81,18 @@ window.auth = (function() {
             throw error;
         }
         return { success: true, user };
+    }
+
+    async function changePassword(currentPassword, newPassword) {
+        const result = await window.gstApi.request('/auth/change-password', {
+            method: 'POST',
+            body: JSON.stringify({
+                current_password: currentPassword,
+                new_password: newPassword
+            })
+        });
+        if (result?.user) updateStoredUser(result.user);
+        return result;
     }
 
     async function restoreSession() {
@@ -76,9 +110,21 @@ window.auth = (function() {
             authData.user = result.user;
             const storage = localStorage.getItem(AUTH_KEY) ? localStorage : sessionStorage;
             storage.setItem(AUTH_KEY, JSON.stringify(authData));
+            if (result.user?.must_change_password) {
+                // Sessão limitada à troca de senha: sem restaurar
+                // estado (o backend bloquearia com 403). O boot
+                // manda para a tela de troca obrigatória.
+                return true;
+            }
             await window.gstApi.restoreState();
             return true;
         } catch (error) {
+            if (!error.status && mustChangePassword()) {
+                // Sem rede e com troca pendente conhecida: não abre
+                // offline com senha temporária; a tela de troca
+                // avisa que precisa de conexão.
+                return true;
+            }
             if (!error.status) {
                 // Sem rede (ou servidor fora do ar): o /auth/me já falhou, então não repete
                 // a chamada. Só inicializa o sincronizador em modo offline, sem tocar no backup local.
@@ -141,6 +187,15 @@ window.auth = (function() {
                         <div class="card-body p-4">
                             <form id="loginForm" novalidate>
                                 <div class="mb-3">
+                                    <label for="loginStore" class="form-label">Loja <span class="text-muted">(se o mesmo usuário existir em mais de uma loja)</span></label>
+                                    <div class="input-group">
+                                        <span class="input-group-text"><i class="bi bi-shop"></i></span>
+                                        <input type="text" class="form-control" id="loginStore"
+                                               placeholder="Nome da loja (opcional)" autocomplete="organization"
+                                               value="${(localStorage.getItem(LOGIN_STORE_KEY) || '').replace(/"/g, '&quot;')}">
+                                    </div>
+                                </div>
+                                <div class="mb-3">
                                     <label for="username" class="form-label">Usuário</label>
                                     <div class="input-group">
                                         <span class="input-group-text"><i class="bi bi-person"></i></span>
@@ -185,7 +240,10 @@ window.auth = (function() {
 
             const username = document.getElementById('username').value.trim();
             const password = document.getElementById('password').value;
+            const store = document.getElementById('loginStore').value.trim();
             const rememberMe = document.getElementById('rememberMe').checked;
+            if (store) localStorage.setItem(LOGIN_STORE_KEY, store);
+            else localStorage.removeItem(LOGIN_STORE_KEY);
 
             if (!username || !password) {
                 window.utils?.showToast('Preencha todos os campos', 'warning');
@@ -196,7 +254,12 @@ window.auth = (function() {
             loginBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Entrando...';
 
             try {
-                const result = await login(username, password, rememberMe);
+                const result = await login(username, password, rememberMe, store);
+                if (result.success && result.mustChangePassword) {
+                    window.utils?.showToast('Troque a senha temporária para continuar.', 'warning');
+                    renderChangePassword(true);
+                    return;
+                }
                 if (result.success) {
                     window.utils?.showToast(`Bem-vindo, ${result.user.nome}!`, 'success');
                     // Redireciona baseado na role (admin → dashboard, operador → pdv)
@@ -205,13 +268,155 @@ window.auth = (function() {
                 }
             } catch (error) {
                 window.utils?.showToast(error.message || 'Erro ao fazer login', 'danger');
+                if (error.code === 'STORE_REQUIRED') {
+                    const storeInput = document.getElementById('loginStore');
+                    storeInput.classList.add('is-invalid');
+                    storeInput.focus();
+                }
                 loginBtn.disabled = false;
                 loginBtn.innerHTML = '<i class="bi bi-box-arrow-in-right me-2"></i>Entrar';
             }
         });
     }
 
+    function changePasswordFormHtml(forced) {
+        return `
+            <form id="changePasswordForm" novalidate>
+                <div class="mb-3">
+                    <label for="currentPassword" class="form-label">${forced ? 'Senha temporária' : 'Senha atual'}</label>
+                    <input type="password" class="form-control" id="currentPassword"
+                           autocomplete="current-password" required autofocus>
+                </div>
+                <div class="mb-3">
+                    <label for="newPassword" class="form-label">Nova senha <span class="text-muted">(mínimo 12 caracteres)</span></label>
+                    <input type="password" class="form-control" id="newPassword"
+                           autocomplete="new-password" minlength="12" required>
+                </div>
+                <div class="mb-3">
+                    <label for="confirmPassword" class="form-label">Confirmar nova senha</label>
+                    <input type="password" class="form-control" id="confirmPassword"
+                           autocomplete="new-password" minlength="12" required>
+                </div>
+                <div class="d-grid gap-2">
+                    <button type="submit" class="btn btn-primary btn-lg" id="changePasswordBtn">
+                        <i class="bi bi-key me-2"></i>Trocar senha
+                    </button>
+                </div>
+            </form>`;
+    }
+
+    function bindChangePasswordForm(onSuccess) {
+        const form = document.getElementById('changePasswordForm');
+        const btn = document.getElementById('changePasswordBtn');
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const current = document.getElementById('currentPassword').value;
+            const next = document.getElementById('newPassword').value;
+            const confirm = document.getElementById('confirmPassword').value;
+            if (!current || next.length < 12) {
+                window.utils?.showToast('Informe a senha atual e uma nova senha com ao menos 12 caracteres.', 'warning');
+                return;
+            }
+            if (next !== confirm) {
+                window.utils?.showToast('A confirmação não confere com a nova senha.', 'warning');
+                return;
+            }
+            if (next === current) {
+                window.utils?.showToast('A nova senha deve ser diferente da atual.', 'warning');
+                return;
+            }
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Trocando...';
+            try {
+                await changePassword(current, next);
+                window.utils?.showToast('Senha trocada com sucesso.', 'success');
+                await onSuccess();
+            } catch (error) {
+                window.utils?.showToast(error.message || 'Erro ao trocar a senha', 'danger');
+                btn.disabled = false;
+                btn.innerHTML = '<i class="bi bi-key me-2"></i>Trocar senha';
+            }
+        });
+    }
+
+    // Tela de troca obrigatória (senha temporária/redefinida): sem
+    // saída para o sistema até trocar — só trocar ou sair da conta.
+    function renderChangePassword(forced = true) {
+        const main = document.getElementById('mainContent');
+        if (!main) return;
+        let loginRoot = document.getElementById('view-login');
+        if (!loginRoot) {
+            loginRoot = document.createElement('div');
+            loginRoot.id = 'view-login';
+            main.insertBefore(loginRoot, main.firstChild);
+        }
+        document.querySelectorAll('#mainContent > [id^="view-"]').forEach(container => {
+            container.style.display = container.id === 'view-login' ? '' : 'none';
+        });
+        const user = getUser();
+        loginRoot.innerHTML = `
+            <div class="row justify-content-center">
+                <div class="col-md-6 col-lg-5">
+                    <div class="card shadow-lg border-0 rounded-lg mt-5">
+                        <div class="card-header bg-primary text-white text-center py-4">
+                            <h3 class="mb-0"><i class="bi bi-key me-2"></i>Trocar senha</h3>
+                            <p class="mb-0 mt-2 small">${forced
+                                ? 'Sua senha é temporária. Defina uma nova senha para continuar.'
+                                : 'Defina uma nova senha para a sua conta.'}</p>
+                        </div>
+                        <div class="card-body p-4">
+                            ${user ? `<p class="text-muted small">${String(user.username).replace(/</g, '&lt;')}${user.store_name ? ' · ' + String(user.store_name).replace(/</g, '&lt;') : ''}</p>` : ''}
+                            ${changePasswordFormHtml(forced)}
+                            <div class="d-grid gap-2 mt-2">
+                                <button type="button" class="btn btn-outline-secondary" id="changePasswordLogout">
+                                    Sair da conta
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>`;
+        document.getElementById('changePasswordLogout')
+            .addEventListener('click', () => logout());
+        bindChangePasswordForm(async () => {
+            try { await window.gstApi.restoreState(); } catch (error) {
+                window.utils?.showToast(error.message || 'Erro ao restaurar os dados da loja.', 'danger');
+            }
+            const current = getUser();
+            window.app.switchView(current?.role === 'admin' ? 'dashboard' : 'pdv');
+        });
+    }
+
+    // Troca voluntária ("Minha senha" na barra superior): modal.
+    function openChangePassword() {
+        if (!isAuthenticated()) return;
+        if (mustChangePassword()) { renderChangePassword(true); return; }
+        document.getElementById('changePasswordModal')?.remove();
+        const overlay = document.createElement('div');
+        overlay.id = 'changePasswordModal';
+        overlay.className = 'modal d-block';
+        overlay.style.background = 'rgba(0,0,0,.5)';
+        overlay.innerHTML = `
+            <div class="modal-dialog">
+                <div class="modal-content">
+                    <div class="modal-header">
+                        <h5 class="modal-title"><i class="bi bi-key me-2"></i>Minha senha</h5>
+                        <button type="button" class="btn-close" id="changePasswordClose" aria-label="Fechar"></button>
+                    </div>
+                    <div class="modal-body">${changePasswordFormHtml(false)}</div>
+                </div>
+            </div>`;
+        document.body.appendChild(overlay);
+        document.getElementById('changePasswordClose')
+            .addEventListener('click', () => overlay.remove());
+        bindChangePasswordForm(async () => overlay.remove());
+    }
+
     function render() {
+        if (isAuthenticated() && mustChangePassword()) {
+            renderChangePassword(true);
+            return;
+        }
         if (isAuthenticated()) {
             // Se já autenticado, redireciona para a view padrão baseada na role
             const user = getUser();
@@ -243,10 +448,14 @@ window.auth = (function() {
     return {
         isAuthenticated,
         getUser,
+        mustChangePassword,
         restoreSession,
         login,
         logout,
         render,
-        renderLogin
+        renderLogin,
+        renderChangePassword,
+        openChangePassword,
+        changePassword
     };
 })();

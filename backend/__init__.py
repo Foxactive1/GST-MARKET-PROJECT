@@ -19,7 +19,9 @@ from urllib.request import Request as UrlRequest, urlopen
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 from flask_cors import CORS
-from flask_jwt_extended import JWTManager, create_access_token, get_jwt_identity, jwt_required
+from flask_jwt_extended import (JWTManager, create_access_token,
+                                get_jwt_identity, jwt_required,
+                                verify_jwt_in_request)
 from flask_migrate import Migrate
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import func, text
@@ -58,6 +60,13 @@ def _is_production():
     return os.getenv("APP_ENV", "").strip().lower() in {"production", "prod"}
 
 
+def _env_int(name, default):
+    try:
+        return int(os.getenv(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+
+
 def _database_url():
     value = os.getenv("DATABASE_URL", "").strip()
     if not value:
@@ -82,6 +91,23 @@ def create_app(test_config=None):
         JWT_SECRET_KEY=os.getenv("JWT_SECRET_KEY") or os.getenv("SECRET_KEY") or (None if production else "dev-only-change-me"),
         JWT_ACCESS_TOKEN_EXPIRES=timedelta(hours=8),
         MAX_CONTENT_LENGTH=16 * 1024 * 1024,
+        # Rate limit de login (MVP usuários): falhas por usuário+loja
+        # e por IP, janela e bloqueio em segundos. Relógio injetável
+        # via LOGIN_RATE_LIMIT_CLOCK (testes); None = time.monotonic.
+        LOGIN_RATE_LIMIT_MAX_ATTEMPTS=_env_int(
+            "LOGIN_RATE_LIMIT_MAX_ATTEMPTS", 5),
+        LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS=_env_int(
+            "LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS", 20),
+        LOGIN_RATE_LIMIT_WINDOW_SECONDS=_env_int(
+            "LOGIN_RATE_LIMIT_WINDOW_SECONDS", 900),
+        LOGIN_RATE_LIMIT_BLOCK_SECONDS=_env_int(
+            "LOGIN_RATE_LIMIT_BLOCK_SECONDS", 900),
+        LOGIN_RATE_LIMIT_CLOCK=None,
+        # Atrás de proxy confiável (Render), o IP real vem em
+        # X-Forwarded-For; só confie com TRUST_PROXY_HEADERS=1, senão
+        # o header é forjável por quem acessa o backend direto.
+        TRUST_PROXY_HEADERS=os.getenv(
+            "TRUST_PROXY_HEADERS", "").strip() in {"1", "true", "yes"},
     )
     if test_config:
         app.config.update(test_config)
@@ -121,25 +147,141 @@ def create_app(test_config=None):
             return jsonify(status="unavailable", database="disconnected"), 503
 
     # -----------------------------------------------------------------------
-    # Auth
+    # Auth + usuários (MVP escopo (a), análise 2026-12-17)
     # -----------------------------------------------------------------------
+    from .users import (LoginRateLimiter, normalize_username,
+                        serialize_user, validate_password)
+    login_limiter = LoginRateLimiter(
+        max_attempts=app.config["LOGIN_RATE_LIMIT_MAX_ATTEMPTS"],
+        window_seconds=app.config["LOGIN_RATE_LIMIT_WINDOW_SECONDS"],
+        block_seconds=app.config["LOGIN_RATE_LIMIT_BLOCK_SECONDS"],
+        clock=app.config.get("LOGIN_RATE_LIMIT_CLOCK"))
+    app.extensions["login_rate_limiter"] = login_limiter
+    # Hash descartável: login de usuário inexistente paga o mesmo
+    # custo de verificação de um existente (timing não vaza existência).
+    _dummy_password_hash = generate_password_hash(
+        "usuario-inexistente-timing")
+
+    def _client_ip():
+        if app.config.get("TRUST_PROXY_HEADERS"):
+            forwarded = request.headers.get("X-Forwarded-For", "")
+            if forwarded.strip():
+                return forwarded.split(",")[0].strip()
+        return request.remote_addr or "sem-ip"
+
+    def _rate_limited_response(retry_after):
+        response = jsonify(
+            error="Muitas tentativas de login. Aguarde alguns "
+                  "minutos e tente novamente.",
+            code="LOGIN_RATE_LIMITED", retry_after_seconds=retry_after)
+        response.status_code = 429
+        response.headers["Retry-After"] = str(retry_after)
+        return response
+
+    def _store_name(store_id):
+        store = db.session.get(Store, store_id)
+        return store.name if store else None
+
+    # Enquanto must_change_password, a sessão só serve para trocar a
+    # senha: todas as demais rotas /api (sync, CRUD, preços, backup,
+    # gestão de usuários) respondem 403 MUST_CHANGE_PASSWORD. Vale
+    # também para JWT emitido antes da redefinição pelo admin — o
+    # estado vem do banco a cada requisição, como active/role já
+    # vinham. Quem não está nesse estado não é afetado (sync normal).
+    _MUST_CHANGE_ALLOWLIST = {"/api/health", "/api/auth/login",
+                              "/api/auth/me",
+                              "/api/auth/change-password"}
+
+    @app.before_request
+    def _enforce_must_change_password():
+        if request.method == "OPTIONS" \
+                or not request.path.startswith("/api/") \
+                or request.path in _MUST_CHANGE_ALLOWLIST \
+                or "Authorization" not in request.headers:
+            return None
+        try:
+            verify_jwt_in_request(optional=True)
+            identity = get_jwt_identity()
+        except Exception:
+            return None  # token inválido: a rota responde 401
+        if not identity:
+            return None
+        user = db.session.get(User, identity)
+        if user and user.active and user.must_change_password:
+            return jsonify(
+                error="Troque a senha temporária para continuar.",
+                code="MUST_CHANGE_PASSWORD"), 403
+        return None
+
     @app.post("/api/auth/login")
     def login():
+        """Login resolvendo a loja.
+
+        ``username`` é único por loja. Campo opcional ``store``
+        (nome exato da loja ou store_id) desambigua quando o mesmo
+        username existe em mais de uma loja; sem ele, a senha
+        desambigua e só há 409 STORE_REQUIRED se a mesma senha
+        conferir em mais de uma loja. Erro de credencial é sempre o
+        mesmo 401 genérico — não vaza existência de usuário/loja.
+        """
         payload = request.get_json(silent=True) or {}
-        username = str(payload.get("username", "")).strip()
-        password = str(payload.get("password", ""))
+        username = normalize_username(payload.get("username"))
+        password = payload.get("password")
+        password = password if isinstance(password, str) else ""
+        store_hint = str(payload.get("store")
+                         or payload.get("store_name")
+                         or payload.get("store_id") or "").strip()
         if not username or not password:
             return jsonify(error="Informe usuário e senha."), 400
-        user = User.query.filter_by(username=username.lower(), active=True).first()
-        if user and user.role not in ("admin", "operador"):
-            user = None
-        if not user or not check_password_hash(user.password_hash, password):
+
+        user_key = f"user:{store_hint.lower()}:{username}"
+        ip_key = f"ip:{_client_ip()}"
+        retry_after = max(
+            login_limiter.retry_after(user_key),
+            login_limiter.retry_after(
+                ip_key,
+                max_attempts=app.config[
+                    "LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS"]))
+        if retry_after:
+            return _rate_limited_response(retry_after)
+
+        query = User.query.filter_by(username=username, active=True)
+        if store_hint:
+            query = query.join(Store, User.store_id == Store.id).filter(
+                db.or_(Store.id == store_hint,
+                       func.lower(Store.name) == store_hint.lower()))
+        candidates = [u for u in query.all()
+                      if u.role in ("admin", "operador")]
+        if not candidates:
+            check_password_hash(_dummy_password_hash, password)
+            matches = []
+        else:
+            matches = [u for u in candidates
+                       if check_password_hash(u.password_hash, password)]
+        if not matches:
+            login_limiter.record_failure(user_key)
+            login_limiter.record_failure(
+                ip_key,
+                max_attempts=app.config[
+                    "LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS"])
             return jsonify(error="Usuário ou senha inválidos."), 401
-        token = create_access_token(identity=user.id, additional_claims={"store_id": user.store_id, "role": user.role})
+        if len(matches) > 1:
+            # Senha correta em mais de uma loja: pede a loja sem
+            # contar como falha nem emitir token ambíguo.
+            return jsonify(
+                error="Informe o nome da loja para concluir o login.",
+                code="STORE_REQUIRED"), 409
+        user = matches[0]
+        login_limiter.record_success(user_key)
+        user.last_login = datetime.now(timezone.utc)
+        db.session.commit()
+        token = create_access_token(
+            identity=user.id,
+            additional_claims={"store_id": user.store_id,
+                               "role": user.role})
         return jsonify(
             access_token=token,
-            user={"id": user.id, "username": user.username, "nome": user.name, "email": user.email,
-                  "role": user.role, "store_id": user.store_id},
+            user=serialize_user(user, _store_name(user.store_id)),
             expires_in=28800,
         )
 
@@ -156,8 +298,57 @@ def create_app(test_config=None):
         user = authenticated_user()
         if not user:
             return jsonify(error="Sessão inválida."), 401
-        return jsonify(user={"id": user.id, "username": user.username, "nome": user.name, "email": user.email,
-                             "role": user.role, "store_id": user.store_id})
+        return jsonify(user=serialize_user(
+            user, _store_name(user.store_id)))
+
+    @app.post("/api/auth/change-password")
+    @jwt_required()
+    def change_password():
+        """Troca da própria senha (voluntária ou obrigatória).
+
+        Exige a senha atual (a temporária, no fluxo obrigatório) e a
+        política existente (mínimo 12), diferente da atual. Sucesso
+        limpa ``must_change_password`` e libera as demais rotas.
+        Usuário com senha travada por restauração de backup não tem
+        senha atual válida: um admin redefine (ou a CLI
+        ``reset-password``) e a troca acontece no login seguinte.
+        """
+        from .backup import RESTORED_PASSWORD_PLACEHOLDER
+        user = authenticated_user()
+        if not user:
+            return jsonify(error="Sessão inválida."), 401
+        payload = request.get_json(silent=True) or {}
+        current = payload.get("current_password")
+        new = payload.get("new_password")
+        current = current if isinstance(current, str) else ""
+        new = new if isinstance(new, str) else ""
+        if user.password_hash == RESTORED_PASSWORD_PLACEHOLDER:
+            return jsonify(
+                error="Sua senha foi travada pela restauração de "
+                      "backup. Peça a um administrador para redefinir "
+                      "sua senha.",
+                code="PASSWORD_LOCKED"), 403
+        change_key = f"change-password:{user.id}"
+        retry_after = login_limiter.retry_after(change_key)
+        if retry_after:
+            return _rate_limited_response(retry_after)
+        if not current or not check_password_hash(
+                user.password_hash, current):
+            login_limiter.record_failure(change_key)
+            return jsonify(error="Senha atual inválida."), 401
+        error = validate_password(new)
+        if error:
+            return jsonify(error=error), 400
+        if new == current:
+            return jsonify(
+                error="A nova senha deve ser diferente da atual."), 400
+        login_limiter.record_success(change_key)
+        user.password_hash = generate_password_hash(new)
+        user.must_change_password = False
+        db.session.commit()
+        return jsonify(
+            ok=True,
+            user=serialize_user(user, _store_name(user.store_id)))
 
     def current_store_id():
         user = authenticated_user()
@@ -171,31 +362,190 @@ def create_app(test_config=None):
     def sync_relational_snapshot():
         """Importa o snapshot local nas tabelas relacionais sem apagar o backup JSON.
 
-        O snapshot é aplicado em uma única transação. IDs do frontend são
-        preservados para que reenvios sejam idempotentes.
+        O snapshot é aplicado em uma única transação. O id do frontend é
+        o ``external_id``, único por loja (Etapa 3): reenvios são
+        idempotentes e o mesmo id local em outra loja não colide.
+        O corpo pode trazer ``deletions`` (campo opcional, clientes
+        antigos não enviam): lista de ``{entity, id, deleted_at}`` com
+        as exclusões feitas offline. Cada deleção vira tombstone +
+        soft-delete na mesma transação; registro com tombstone é
+        ignorado na extração, mesmo vindo de snapshot antigo.
         """
         from datetime import date
         from .models import (
-            CashierSession, Client, FidelityConfig, Inventory, Product,
-            Sale, SaleItem, Supplier,
+            CashierSession, Category, Client, FidelityConfig,
+            FidelityTransaction, Inventory, PriceHistory, Product,
+            PurchaseOrder, PurchaseOrderItem, Sale, SaleItem, Supplier,
+        )
+        from .tombstones import (
+            ADMIN_ONLY_DELETE_ENTITIES, apply_tombstone, find_by_external,
+            new_internal_id, normalize_entity,
+            strip_tombstoned_from_payload, tombstone_keys,
         )
 
+        # Contexto do registro em processamento: permite que todo erro de
+        # validação identifique seção/registro/campo na resposta, em vez do
+        # 500 genérico de antes (análise 2026-12-16, §5 item 5 / §7 item 4).
+        ctx = {"section": None, "record_id": None}
+
         class SyncError(Exception):
-            def __init__(self, message, status=400, code="SYNC_VALIDATION_ERROR"):
+            """Erro identificável do snapshot (400/403/409).
+
+            Mantém o padrão existente ``{error, code}`` e acrescenta
+            ``section``/``record_id``/``field`` quando aplicável. Qualquer
+            SyncError aborta a transação inteira (rollback total).
+            """
+            def __init__(self, message, status=400,
+                         code="SYNC_VALIDATION_ERROR", section=None,
+                         record_id=None, field=None):
                 self.message = message
                 self.status = status
                 self.code = code
+                self.section = section if section is not None else ctx.get("section")
+                self.record_id = (record_id if record_id is not None
+                                  else ctx.get("record_id"))
+                self.field = field
 
-        def as_decimal(value, field, scale="0.01", default=None):
+        def _field_name(field):
+            return field.split(".", 1)[1] if field and "." in field else field
+
+        def _invalid(field, message):
+            raise SyncError(message, field=_field_name(field))
+
+        def as_decimal(value, field, scale="0.01", default=None,
+                       min_value=None):
             if value is None or value == "":
                 return default
+            if isinstance(value, bool):
+                _invalid(field, f"Valor inválido no campo {field}.")
             try:
-                result = Decimal(str(value)).quantize(Decimal(scale), rounding=ROUND_HALF_UP)
+                result = Decimal(str(value)).quantize(
+                    Decimal(scale), rounding=ROUND_HALF_UP)
             except (InvalidOperation, TypeError, ValueError):
-                raise SyncError(f"Valor inválido no campo {field}.")
+                _invalid(field, f"Valor inválido no campo {field}.")
             if not result.is_finite():
-                raise SyncError(f"Valor não finito no campo {field}.")
+                _invalid(field, f"Valor não finito no campo {field}.")
+            # Overflow vs. coluna Numeric: 0.01/0.001 -> Numeric(14,x);
+            # 0.0001 (taxa de fidelidade) -> Numeric(12,4). No SQLite dos
+            # testes isso passaria; no Postgres viraria 500 sem detalhe.
+            decimals = -Decimal(scale).as_tuple().exponent
+            precision = 12 if decimals == 4 else 14
+            if abs(result) >= Decimal(10) ** (precision - decimals):
+                _invalid(field,
+                         f"Valor fora do limite suportado no campo {field} "
+                         f"(máximo Numeric({precision},{decimals})).")
+            if min_value is not None and result < Decimal(str(min_value)):
+                _invalid(field,
+                         f"Valor negativo não permitido no campo {field}.")
             return result
+
+        def as_int(value, field, default=None, min_value=None):
+            """int() protegido: 'abc'/bool/fração viram 400 identificável."""
+            if value is None or value == "":
+                return default
+            if isinstance(value, bool):
+                _invalid(field, f"Valor inteiro inválido no campo {field}.")
+            try:
+                parsed = Decimal(str(value).strip())
+            except (InvalidOperation, TypeError, ValueError, AttributeError):
+                _invalid(field, f"Valor inteiro inválido no campo {field}.")
+            if not parsed.is_finite() or parsed != parsed.to_integral_value():
+                _invalid(field, f"Valor inteiro inválido no campo {field}.")
+            result = int(parsed)
+            # Colunas Integer do Postgres são int32; SQLite aceitaria mais.
+            if not -2 ** 31 <= result <= 2 ** 31 - 1:
+                _invalid(field,
+                         f"Valor fora do limite suportado no campo {field}.")
+            if min_value is not None and result < min_value:
+                _invalid(field,
+                         f"Valor negativo não permitido no campo {field}.")
+            return result
+
+        def _bool(value, field, default=False):
+            """Booleano tolerante a texto: bool('false') é True em Python.
+
+            Aceita bool, 0/1 e 'true'/'false'/'sim'/'não' etc. Qualquer
+            outra coisa é 400 identificável, não coerção silenciosa.
+            """
+            if value is None or value == "":
+                return default
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, (int, float)) and value in (0, 1):
+                return bool(value)
+            if isinstance(value, str):
+                normalized = value.strip().lower()
+                if normalized in ("true", "1", "sim", "yes", "on"):
+                    return True
+                if normalized in ("false", "0", "não", "nao", "no", "off"):
+                    return False
+                if normalized == "":
+                    return default
+            _invalid(field, f"Valor booleano inválido no campo {field}.")
+
+        def as_str(value, field, max_length):
+            """String de coluna curta validada (não truncada em silêncio).
+
+            Usado nos campos-chave (CPF/CNPJ/código/número/e-mail/telefone);
+            truncamento cosmético de nomes/status foi mantido como estava.
+            """
+            if value is None:
+                return None
+            if isinstance(value, (bool, dict, list)):
+                _invalid(field, f"Valor inválido no campo {field}.")
+            text = str(value).strip()
+            if not text:
+                return None
+            if len(text) > max_length:
+                _invalid(field,
+                         f"Valor excede {max_length} caracteres "
+                         f"no campo {field}.")
+            return text
+
+        def check_id(record_id, max_length=36):
+            """PK String(36) (100 nas tabelas de movimento): id maior é 400
+            identificável aqui, em vez de erro de coluna só no Postgres."""
+            if len(record_id) > max_length:
+                raise SyncError(
+                    f"Identificador excede {max_length} caracteres "
+                    f"({len(record_id)} recebidos).",
+                    field="id")
+
+        def check_unique(model, column, value, field, label):
+            """Pré-checagem de unicidade (store_id, valor) -> 409 com
+            seção/registro/campo, em vez de IntegrityError virar 500.
+            O autoflush da consulta enxerga duplicados do mesmo payload.
+            """
+            if not value:
+                return
+            duplicate = model.query.filter(
+                model.store_id == store_id,
+                column == value,
+                model.deleted_at.is_(None),
+                # Exclui o próprio registro, inclusive linha legada
+                # ainda sem external_id (id local na PK).
+                db.not_(db.or_(
+                    model.external_id == ctx.get("record_id"),
+                    db.and_(model.external_id.is_(None),
+                            model.id == ctx.get("record_id")),
+                )),
+            ).first()
+            if duplicate:
+                raise SyncError(
+                    f"{label} duplicado ({value}) nos registros "
+                    f"{duplicate.external_id or duplicate.id} e "
+                    f"{ctx.get('record_id')}. "
+                    "Corrija a duplicidade antes de sincronizar.",
+                    409, "DUPLICATE_UNIQUE_VALUE",
+                    field=_field_name(field))
+
+        # Sinal: validamos negativo só onde é claramente inválido (preço,
+        # custo, pontos do cliente/config, contadores, quantidades de
+        # pedido de compra, estoque mínimo/máximo). Não validamos onde o
+        # sinal é ambíguo/legítimo: products.qtd/sold (estoque negativo
+        # operacional), totais e itens de venda (devolução/estorno),
+        # pontos de transação de fidelidade (resgate/expiração) e saldos
+        # de caixa. Overflow e tipo são validados em todos os casos.
 
         def as_datetime(value, field):
             if not value:
@@ -204,7 +554,7 @@ def create_app(test_config=None):
                 parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
                 return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
             except (TypeError, ValueError):
-                raise SyncError(f"Data inválida no campo {field}.")
+                _invalid(field, f"Data inválida no campo {field}.")
 
         def as_date(value, field):
             if not value:
@@ -212,7 +562,7 @@ def create_app(test_config=None):
             try:
                 return date.fromisoformat(str(value)[:10])
             except (TypeError, ValueError):
-                raise SyncError(f"Data inválida no campo {field}.")
+                _invalid(field, f"Data inválida no campo {field}.")
 
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
@@ -251,26 +601,121 @@ def create_app(test_config=None):
             for name, rows in (("suppliers", suppliers), ("clients", clients),
                                ("products", products), ("sales", sales)):
                 if not isinstance(rows, list):
-                    raise SyncError(f"A seção {name} precisa ser uma lista.")
+                    raise SyncError(f"A seção {name} precisa ser uma lista.",
+                                    section=name, field=name)
                 if len(rows) > 10000:
-                    raise SyncError(f"A seção {name} excede o limite de 10.000 registros.")
+                    raise SyncError(
+                        f"A seção {name} excede o limite de 10.000 registros.",
+                        section=name, field=name)
+
+            # Deleções offline (Etapa 3). Campo opcional: cliente antigo
+            # sem ``deletions`` continua funcionando; servidor antigo
+            # ignoraria o campo, por isso o deploy é backend primeiro e
+            # o frontend só limpa a fila com o ack ``deletions_applied``.
+            deletions_raw = body.get("deletions")
+            if deletions_raw is None:
+                deletions_raw = []
+            if not isinstance(deletions_raw, list) \
+                    or len(deletions_raw) > 10000:
+                raise SyncError(
+                    "O campo deletions precisa ser uma lista de até "
+                    "10.000 registros.",
+                    section="deletions", field="deletions")
+            deletions_to_apply = []
+            deletions_rejected = []
+            seen_deletions = set()
+            for entry in deletions_raw:
+                ctx.update(section="deletions", record_id=None)
+                if not isinstance(entry, dict):
+                    raise SyncError("Deleção inválida no snapshot.",
+                                    field="deletions")
+                entity = normalize_entity(entry.get("entity"))
+                external_id = str(entry.get("id") or "").strip()
+                ctx["record_id"] = external_id or None
+                if entity is None:
+                    raise SyncError(
+                        f"Entidade de deleção desconhecida: "
+                        f"{entry.get('entity')!r}.",
+                        field="entity")
+                if not external_id:
+                    raise SyncError("Deleção sem identificador.",
+                                    field="id")
+                check_id(external_id, 100)
+                client_deleted_at = None
+                if entry.get("deleted_at"):
+                    client_deleted_at = as_datetime(
+                        entry.get("deleted_at"), "deletions.deleted_at")
+                if (entity, external_id) in seen_deletions:
+                    continue
+                seen_deletions.add((entity, external_id))
+                if user.role != "admin" \
+                        and entity in ADMIN_ONLY_DELETE_ENTITIES:
+                    # Cadastro protegido: a deleção é recusada e
+                    # reportada, sem bloquear o restante do sync. A
+                    # fila do dispositivo a mantém até um admin
+                    # sincronizar do mesmo aparelho.
+                    deletions_rejected.append({
+                        "entity": entity, "id": external_id,
+                        "code": "DELETION_FORBIDDEN",
+                        "error": "Operadores não podem excluir "
+                                 "cadastros protegidos pelo snapshot.",
+                    })
+                    continue
+                deletions_to_apply.append(
+                    (entity, external_id, client_deleted_at))
+
+            # Tombstone sempre vence para o mesmo external_id: os já
+            # gravados + os que este sync vai aplicar. Registro
+            # tombstonado no snapshot é ignorado (não ressuscita, não
+            # atualiza), venha de base antiga ou da resolução de
+            # conflito "manter local" com cópia velha.
+            tombstoned = tombstone_keys(store_id) | {
+                (entity, external_id)
+                for entity, external_id, _ in deletions_to_apply
+            }
+            tombstoned_skipped = 0
+
+            def find_row(model, external_id):
+                return find_by_external(model, store_id, external_id)
+
+            def create_row(model, external_id, **kwargs):
+                row = model(
+                    id=new_internal_id(model, external_id),
+                    external_id=external_id, store_id=store_id, **kwargs)
+                db.session.add(row)
+                return row
 
             # 1. Fornecedores: primeiro, pois produtos podem referenciá-los.
             for item in suppliers:
+                ctx.update(section="suppliers", record_id=None)
                 if not isinstance(item, dict):
                     raise SyncError("Fornecedor inválido no snapshot.")
                 record_id = str(item.get("id") or "").strip()
+                ctx["record_id"] = record_id or None
+                if record_id and ("supplier", record_id) in tombstoned:
+                    tombstoned_skipped += 1
+                    continue
                 nome = str(item.get("nome") or "").strip()
                 if not record_id or not nome:
-                    raise SyncError("Fornecedor precisa de id e nome.")
-                row = Supplier.query.filter_by(id=record_id, store_id=store_id).first()
+                    raise SyncError("Fornecedor precisa de id e nome.",
+                                    field="id" if not record_id else "nome")
+                check_id(record_id)
+                cnpj = as_str(item.get("cnpj"), "suppliers.cnpj", 24)
+                phone = as_str(item.get("phone") or item.get("fone"),
+                               "suppliers.phone", 40)
+                email = as_str(item.get("email"), "suppliers.email", 254)
+                check_unique(Supplier, Supplier.cnpj, cnpj,
+                             "suppliers.cnpj", "CNPJ")
+                active = _bool(item.get("active", True),
+                               "suppliers.active", True)
+                row = find_row(Supplier, record_id)
                 supplier_values = {
                     "nome": nome[:160],
-                    "cnpj": str(item.get("cnpj") or "").strip() or None,
-                    "phone": str(item.get("phone") or item.get("fone") or "").strip() or None,
-                    "email": str(item.get("email") or "").strip() or None,
+                    "cnpj": cnpj,
+                    "phone": phone,
+                    "email": email,
                     "address": str(item.get("address") or item.get("endereco") or "").strip() or None,
-                    "active": bool(item.get("active", True)),
+                    "active": active,
                 }
                 if user.role != "admin":
                     if not row or any(getattr(row, field) != value for field, value in supplier_values.items()):
@@ -279,58 +724,84 @@ def create_app(test_config=None):
                             403, "SUPPLIER_WRITE_FORBIDDEN"
                         )
                 if not row:
-                    row = Supplier(id=record_id, store_id=store_id, nome=nome)
-                    db.session.add(row)
+                    row = create_row(Supplier, record_id, nome=nome)
                 row.nome = nome[:160]
-                row.cnpj = str(item.get("cnpj") or "").strip() or None
-                row.phone = str(item.get("phone") or item.get("fone") or "").strip() or None
-                row.email = str(item.get("email") or "").strip() or None
-                row.address = str(item.get("address") or item.get("endereco") or "").strip() or None
-                row.active = bool(item.get("active", True))
+                row.cnpj = cnpj
+                row.phone = phone
+                row.email = email
+                row.address = supplier_values["address"]
+                row.active = active
                 row.raw_data = item
 
             db.session.flush()
 
             # 2. Clientes.
             for item in clients:
+                ctx.update(section="clients", record_id=None)
                 if not isinstance(item, dict):
                     raise SyncError("Cliente inválido no snapshot.")
                 record_id = str(item.get("id") or "").strip()
+                ctx["record_id"] = record_id or None
+                if record_id and ("client", record_id) in tombstoned:
+                    tombstoned_skipped += 1
+                    continue
                 nome = str(item.get("nome") or item.get("name") or "").strip()
                 if not record_id or not nome:
-                    raise SyncError("Cliente precisa de id e nome.")
-                row = Client.query.filter_by(id=record_id, store_id=store_id).first()
-                if not row:
-                    row = Client(id=record_id, store_id=store_id, nome=nome)
-                    db.session.add(row)
-                row.nome = nome[:160]
-                row.cpf = str(item.get("cpf") or "").strip() or None
-                row.phone = str(item.get("phone") or item.get("fone") or item.get("telefone") or "").strip() or None
-                row.email = str(item.get("email") or "").strip() or None
-                row.birth_date = as_date(item.get("birthDate") or item.get("birth_date"), "clients.birthDate")
-                row.fidelity_code = str(item.get("fid") or item.get("fidelity_code") or "").strip() or None
-                row.points = int(item.get("points") or 0)
-                row.total_purchases = as_decimal(
+                    raise SyncError("Cliente precisa de id e nome.",
+                                    field="id" if not record_id else "nome")
+                check_id(record_id)
+                cpf = as_str(item.get("cpf"), "clients.cpf", 20)
+                phone = as_str(item.get("phone") or item.get("fone")
+                               or item.get("telefone"), "clients.phone", 40)
+                email = as_str(item.get("email"), "clients.email", 254)
+                fidelity_code = as_str(
+                    item.get("fid") or item.get("fidelity_code"),
+                    "clients.fid", 32)
+                # Unicidade antes de mutar: consultar depois de atribuir
+                # dispararia autoflush e IntegrityError (500) em vez de 409.
+                check_unique(Client, Client.cpf, cpf, "clients.cpf", "CPF")
+                check_unique(Client, Client.fidelity_code, fidelity_code,
+                             "clients.fid", "Código de fidelidade")
+                points = as_int(item.get("points"), "clients.points",
+                                default=0, min_value=0)
+                total_purchases = as_decimal(
                     item.get("totalPurchases", item.get("total_purchases", 0)),
-                    "clients.totalPurchases", default=Decimal("0.00")
-                )
-                row.active = bool(item.get("active", True))
+                    "clients.totalPurchases", default=Decimal("0.00"),
+                    min_value=0)
+                active = _bool(item.get("active", True),
+                               "clients.active", True)
+                row = find_row(Client, record_id)
+                if not row:
+                    row = create_row(Client, record_id, nome=nome)
+                row.nome = nome[:160]
+                row.cpf = cpf
+                row.phone = phone
+                row.email = email
+                row.birth_date = as_date(item.get("birthDate") or item.get("birth_date"), "clients.birthDate")
+                row.fidelity_code = fidelity_code
+                row.points = points
+                row.total_purchases = total_purchases
+                row.active = active
                 row.raw_data = item
 
             # Operadores podem reenviar a configuração existente, mas não criá-la
             # nem alterar parâmetros administrativos de fidelidade.
             fidelity = payload.get("fidelity")
+            ctx.update(section="fidelity", record_id=None)
+            if fidelity is not None and not isinstance(fidelity, dict):
+                raise SyncError("A seção fidelity precisa ser um objeto.",
+                                field="fidelity")
             if isinstance(fidelity, dict) and user.role != "admin":
                 config = FidelityConfig.query.filter_by(store_id=store_id).first()
                 fidelity_fields = {
-                    "enabled": (("enabled",), bool),
-                    "points_rate": (("rate", "points_rate"), lambda value: as_decimal(value, "fidelity.rate", "0.0001")),
-                    "signup_bonus": (("bonus", "signup_bonus"), int),
-                    "discount_points": (("discountPoints", "discount_points"), int),
-                    "discount_value": (("discountValue", "discount_value"), lambda value: as_decimal(value, "fidelity.discountValue")),
-                    "expiry_days": (("expiryDays", "expiry_days"), int),
-                    "birthday_bonus": (("birthdayBonus", "birthday_bonus"), bool),
-                    "first_purchase_bonus": (("firstPurchaseBonus", "first_purchase_bonus"), bool),
+                    "enabled": (("enabled",), lambda value: _bool(value, "fidelity.enabled", True)),
+                    "points_rate": (("rate", "points_rate"), lambda value: as_decimal(value, "fidelity.rate", "0.0001", min_value=0)),
+                    "signup_bonus": (("bonus", "signup_bonus"), lambda value: as_int(value, "fidelity.bonus", min_value=0)),
+                    "discount_points": (("discountPoints", "discount_points"), lambda value: as_int(value, "fidelity.discountPoints", min_value=0)),
+                    "discount_value": (("discountValue", "discount_value"), lambda value: as_decimal(value, "fidelity.discountValue", min_value=0)),
+                    "expiry_days": (("expiryDays", "expiry_days"), lambda value: as_int(value, "fidelity.expiryDays", min_value=0)),
+                    "birthday_bonus": (("birthdayBonus", "birthday_bonus"), lambda value: _bool(value, "fidelity.birthdayBonus")),
+                    "first_purchase_bonus": (("firstPurchaseBonus", "first_purchase_bonus"), lambda value: _bool(value, "fidelity.firstPurchaseBonus")),
                 }
                 for field, (aliases, converter) in fidelity_fields.items():
                     supplied = next((key for key in aliases if key in fidelity), None)
@@ -348,53 +819,121 @@ def create_app(test_config=None):
                 if not config:
                     config = FidelityConfig(store_id=store_id)
                     db.session.add(config)
-                config.enabled = bool(fidelity.get("enabled", True))
+                config.enabled = _bool(fidelity.get("enabled", True),
+                                       "fidelity.enabled", True)
                 config.points_rate = as_decimal(fidelity.get("rate", fidelity.get("points_rate", 1)),
-                                                "fidelity.rate", "0.0001", Decimal("1.0000"))
-                config.signup_bonus = int(fidelity.get("bonus", fidelity.get("signup_bonus", 0)) or 0)
-                config.discount_points = int(fidelity.get("discountPoints", fidelity.get("discount_points", 100)) or 100)
+                                                "fidelity.rate", "0.0001", Decimal("1.0000"),
+                                                min_value=0)
+                # as_int com default só quando ausente/None: 0 explícito
+                # não vira mais 100/365 (bug do ``or`` apontado na análise).
+                config.signup_bonus = as_int(
+                    fidelity.get("bonus", fidelity.get("signup_bonus", 0)),
+                    "fidelity.bonus", default=0, min_value=0)
+                config.discount_points = as_int(
+                    fidelity.get("discountPoints", fidelity.get("discount_points", 100)),
+                    "fidelity.discountPoints", default=100, min_value=0)
                 config.discount_value = as_decimal(
                     fidelity.get("discountValue", fidelity.get("discount_value", 5)),
-                    "fidelity.discountValue", default=Decimal("5.00")
-                )
-                config.expiry_days = int(fidelity.get("expiryDays", fidelity.get("expiry_days", 365)) or 365)
-                config.birthday_bonus = bool(fidelity.get("birthdayBonus", fidelity.get("birthday_bonus", False)))
-                config.first_purchase_bonus = bool(fidelity.get("firstPurchaseBonus", fidelity.get("first_purchase_bonus", False)))
+                    "fidelity.discountValue", default=Decimal("5.00"),
+                    min_value=0)
+                config.expiry_days = as_int(
+                    fidelity.get("expiryDays", fidelity.get("expiry_days", 365)),
+                    "fidelity.expiryDays", default=365, min_value=0)
+                config.birthday_bonus = _bool(
+                    fidelity.get("birthdayBonus", fidelity.get("birthday_bonus", False)),
+                    "fidelity.birthdayBonus")
+                config.first_purchase_bonus = _bool(
+                    fidelity.get("firstPurchaseBonus", fidelity.get("first_purchase_bonus", False)),
+                    "fidelity.firstPurchaseBonus")
 
             db.session.flush()
 
             # 3. Produtos e estoque. products.qtd e inventory.quantity são
             # mantidos sincronizados durante a transição de fonte de verdade.
             for item in products:
+                ctx.update(section="products", record_id=None)
                 if not isinstance(item, dict):
                     raise SyncError("Produto inválido no snapshot.")
                 record_id = str(item.get("id") or "").strip()
+                ctx["record_id"] = record_id or None
+                if record_id and ("product", record_id) in tombstoned:
+                    tombstoned_skipped += 1
+                    continue
                 nome = str(item.get("nome") or item.get("name") or "").strip()
                 if not record_id or not nome:
-                    raise SyncError("Produto precisa de id e nome.")
-                code = str(item.get("code") or item.get("codigo") or "").strip() or None
+                    raise SyncError("Produto precisa de id e nome.",
+                                    field="id" if not record_id else "nome")
+                check_id(record_id)
+                code = as_str(item.get("code") or item.get("codigo"),
+                              "products.code", 80)
                 if code:
                     duplicate = Product.query.filter(
                         Product.store_id == store_id,
                         Product.code == code,
-                        Product.id != record_id,
+                        Product.deleted_at.is_(None),
+                        db.not_(db.or_(
+                            Product.external_id == record_id,
+                            db.and_(Product.external_id.is_(None),
+                                    Product.id == record_id),
+                        )),
                     ).first()
                     if duplicate:
                         raise SyncError(
                             f"Código de barras duplicado ({code}) nos produtos "
-                            f"{duplicate.id} e {record_id}. Corrija a duplicidade antes de sincronizar.",
-                            409, "DUPLICATE_PRODUCT_CODE"
+                            f"{duplicate.external_id or duplicate.id} e {record_id}. Corrija a duplicidade antes de sincronizar.",
+                            409, "DUPLICATE_PRODUCT_CODE", field="code"
                         )
-                supplier_id = str(item.get("supplierId") or item.get("supplier_id") or "").strip() or None
-                if supplier_id and not Supplier.query.filter_by(id=supplier_id, store_id=store_id).first():
-                    raise SyncError(f"Fornecedores do produto {record_id} não encontrado nesta loja.")
+                # supplierId do snapshot é external_id; a FK guarda o
+                # id interno. Fornecedor tombstonado mas existente
+                # mantém o vínculo (histórico); tombstonado e ausente
+                # vira NULL em vez de derrubar o sync de um snapshot
+                # antigo que ainda referencia o fornecedor excluído.
+                supplier_external = str(item.get("supplierId") or item.get("supplier_id") or "").strip() or None
+                supplier_id = None
+                if supplier_external:
+                    supplier_row = find_row(Supplier, supplier_external)
+                    if supplier_row:
+                        supplier_id = supplier_row.id
+                    elif ("supplier", supplier_external) not in tombstoned:
+                        raise SyncError(
+                            f"Fornecedor do produto {record_id} não encontrado nesta loja.",
+                            field="supplierId")
                 category_id = str(item.get("category_id") or "").strip() or None
-                if category_id:
-                    from .models import Category
-                    if not Category.query.filter_by(id=category_id, store_id=store_id).first():
-                        category_id = None
+                if category_id and not Category.query.filter_by(
+                        id=category_id, store_id=store_id).first():
+                    category_id = None
+                # Categoria em texto livre (formato atual da PWA) vira registro
+                # relacional, reutilizado entre produtos da mesma loja.
+                # Nome de categoria é chave única (store_id, name):
+                # validar o comprimento em vez de truncar em silêncio.
+                category_name = as_str(
+                    item.get("categoria") or item.get("category"),
+                    "products.categoria", 120)
+                if not category_id and category_name:
+                    category = Category.query.filter_by(
+                        store_id=store_id, name=category_name).first()
+                    if not category:
+                        category = Category(store_id=store_id, name=category_name)
+                        db.session.add(category)
+                        db.session.flush()
+                    category_id = category.id
                 quantity = as_decimal(item.get("qtd", item.get("quantity", 0)), "products.qtd", "0.001", Decimal("0.000"))
-                row = Product.query.filter_by(id=record_id, store_id=store_id).first()
+                preco = as_decimal(item.get("preco", item.get("price", 0)),
+                                   "products.preco", default=Decimal("0.00"),
+                                   min_value=0)
+                cost = as_decimal(item.get("cost"), "products.cost",
+                                  min_value=0)
+                min_stock = as_decimal(
+                    item.get("min_stock", item.get("minStock", 0)),
+                    "products.min_stock", "0.001", Decimal("0.000"),
+                    min_value=0)
+                max_stock = as_decimal(
+                    item.get("max_stock", item.get("maxStock")),
+                    "products.max_stock", "0.001", min_value=0)
+                unit = as_str(item.get("unit"), "products.unit", 20) or "UN"
+                active = _bool(item.get("active", True),
+                               "products.active", True)
+                row = find_row(Product, record_id)
                 if user.role != "admin":
                     if not row:
                         raise SyncError(
@@ -404,15 +943,18 @@ def create_app(test_config=None):
                     protected_changes = {
                         "code": code,
                         "nome": nome[:200],
-                        "preco": as_decimal(item.get("preco", item.get("price", 0)), "products.preco", default=Decimal("0.00")),
-                        "cost": as_decimal(item.get("cost"), "products.cost"),
-                        "categoria": str(item.get("categoria") or item.get("category") or "").strip() or None,
-                        "category_id": category_id,
-                        "unit": str(item.get("unit") or "UN").strip()[:20],
+                        "preco": preco,
+                        "cost": cost,
+                        "categoria": category_name,
+                        # category_id derivado do texto não é alteração do
+                        # operador; só compara quando veio explícito.
+                        **({"category_id": category_id}
+                           if item.get("category_id") else {}),
+                        "unit": unit,
                         "supplier_id": supplier_id,
-                        "active": bool(item.get("active", True)),
-                        "min_stock": as_decimal(item.get("min_stock", item.get("minStock", 0)), "products.min_stock", "0.001", Decimal("0.000")),
-                        "max_stock": as_decimal(item.get("max_stock", item.get("maxStock")), "products.max_stock", "0.001"),
+                        "active": active,
+                        "min_stock": min_stock,
+                        "max_stock": max_stock,
                         "expires_on": as_date(item.get("expires_on") or item.get("expiryDate"), "products.expires_on"),
                     }
                     if any(getattr(row, field) != value for field, value in protected_changes.items()):
@@ -421,26 +963,25 @@ def create_app(test_config=None):
                             403, "PRODUCT_WRITE_FORBIDDEN"
                         )
                 if not row:
-                    row = Product(id=record_id, store_id=store_id, nome=nome)
-                    db.session.add(row)
+                    row = create_row(Product, record_id, nome=nome)
                 row.code = code
                 row.nome = nome[:200]
-                row.categoria = str(item.get("categoria") or item.get("category") or "").strip() or None
+                row.categoria = category_name
                 row.category_id = category_id
-                row.unit = str(item.get("unit") or "UN").strip()[:20]
-                row.preco = as_decimal(item.get("preco", item.get("price", 0)), "products.preco", default=Decimal("0.00"))
-                row.cost = as_decimal(item.get("cost"), "products.cost")
+                row.unit = unit
+                row.preco = preco
+                row.cost = cost
                 row.qtd = quantity
-                row.min_stock = as_decimal(item.get("min_stock", item.get("minStock", 0)), "products.min_stock", "0.001", Decimal("0.000"))
-                row.max_stock = as_decimal(item.get("max_stock", item.get("maxStock")), "products.max_stock", "0.001")
+                row.min_stock = min_stock
+                row.max_stock = max_stock
                 row.supplier_id = supplier_id
                 row.expires_on = as_date(item.get("expires_on") or item.get("expiryDate"), "products.expires_on")
                 row.sold = as_decimal(item.get("sold", 0), "products.sold", "0.001", Decimal("0.000"))
-                row.active = bool(item.get("active", True))
+                row.active = active
                 row.raw_data = item
-                inventory = db.session.get(Inventory, (store_id, record_id))
+                inventory = db.session.get(Inventory, (store_id, row.id))
                 if not inventory:
-                    inventory = Inventory(store_id=store_id, product_id=record_id)
+                    inventory = Inventory(store_id=store_id, product_id=row.id)
                     db.session.add(inventory)
                 inventory.quantity = quantity
                 inventory.min_stock = row.min_stock
@@ -451,17 +992,27 @@ def create_app(test_config=None):
             # que não tenham sessão correspondente permanecem em raw_data.
             cashier_data = payload.get("pdvSession")
             cashier_id = None
+            ctx.update(section="pdvSession", record_id=None)
+            if cashier_data is not None and not isinstance(cashier_data, dict):
+                raise SyncError("A seção pdvSession precisa ser um objeto.",
+                                field="pdvSession")
             if isinstance(cashier_data, dict):
                 cashier_id = str(cashier_data.get("id") or cashier_data.get("sessionId") or "").strip() or None
+                ctx["record_id"] = cashier_id
+                if cashier_id and ("cashier_session", cashier_id) in tombstoned:
+                    tombstoned_skipped += 1
+                    cashier_id = None
                 if cashier_id:
-                    cashier = CashierSession.query.filter_by(id=cashier_id, store_id=store_id).first()
+                    check_id(cashier_id, 100)
+                    cashier = find_row(CashierSession, cashier_id)
                     if not cashier:
-                        cashier = CashierSession(id=cashier_id, store_id=store_id)
-                        db.session.add(cashier)
+                        cashier = create_row(CashierSession, cashier_id)
                     cashier.operator_name = str(cashier_data.get("operatorName") or cashier_data.get("operator") or "")[:160] or None
                     cashier.opening_balance = as_decimal(cashier_data.get("openingBalance", 0), "pdvSession.openingBalance", default=Decimal("0.00"))
                     cashier.total_sales = as_decimal(cashier_data.get("totalSales", 0), "pdvSession.totalSales", default=Decimal("0.00"))
-                    cashier.sales_count = int(cashier_data.get("salesCount") or 0)
+                    cashier.sales_count = as_int(cashier_data.get("salesCount"),
+                                                 "pdvSession.salesCount",
+                                                 default=0, min_value=0)
                     cashier.status = str(cashier_data.get("status") or "aberto")[:20]
                     cashier.opened_at = as_datetime(cashier_data.get("openedAt"), "pdvSession.openedAt")
                     cashier.closing_balance = as_decimal(
@@ -482,23 +1033,36 @@ def create_app(test_config=None):
             # explícitos neste dialeto mantêm a suíte de testes equivalente.
             next_sqlite_item_id = (db.session.query(func.max(SaleItem.id)).scalar() or 0) + 1
             for item in sales:
+                ctx.update(section="sales", record_id=None)
                 if not isinstance(item, dict):
                     raise SyncError("Venda inválida no snapshot.")
                 sale_id = str(item.get("id") or "").strip()
+                ctx["record_id"] = sale_id or None
                 if not sale_id:
-                    raise SyncError("Venda sem identificador.")
-                client_id = str(item.get("clientId") or item.get("client_id") or "").strip() or None
-                if client_id and not Client.query.filter_by(id=client_id, store_id=store_id).first():
-                    client_id = None
+                    raise SyncError("Venda sem identificador.", field="id")
+                if ("sale", sale_id) in tombstoned:
+                    tombstoned_skipped += 1
+                    continue
+                check_id(sale_id, 100)
+                # Referências do snapshot são external_id; FKs guardam
+                # o id interno. Cliente tombstonado mas existente
+                # (anonimizado) mantém o vínculo histórico da venda.
+                client_external = str(item.get("clientId") or item.get("client_id") or "").strip() or None
+                client_row = find_row(Client, client_external) \
+                    if client_external else None
+                client_id = client_row.id if client_row else None
                 requested_cashier = str(item.get("cashierSession") or item.get("cashier_session_id") or "").strip() or None
-                if requested_cashier and not CashierSession.query.filter_by(id=requested_cashier, store_id=store_id).first():
+                cashier_row = find_row(CashierSession, requested_cashier) \
+                    if requested_cashier else None
+                if requested_cashier and not cashier_row:
                     # Não reatribui uma venda histórica à sessão atualmente aberta.
                     # Mantém a referência original em raw_data para reconciliação posterior.
                     requested_cashier = None
-                sale = Sale.query.filter_by(id=sale_id, store_id=store_id).first()
+                else:
+                    requested_cashier = cashier_row.id if cashier_row else None
+                sale = find_row(Sale, sale_id)
                 if not sale:
-                    sale = Sale(id=sale_id, store_id=store_id)
-                    db.session.add(sale)
+                    sale = create_row(Sale, sale_id)
                 sale.client_id = client_id
                 sale.cashier_session_id = requested_cashier
                 sale.operator_name = str(item.get("operatorName") or item.get("operator") or "")[:160] or None
@@ -515,32 +1079,38 @@ def create_app(test_config=None):
                 db.session.flush()
 
                 if "items" not in item or not isinstance(item.get("items"), list):
-                    raise SyncError(f"Itens da venda {sale_id} precisam ser uma lista explícita.")
+                    raise SyncError(
+                        f"Itens da venda {sale_id} precisam ser uma lista explícita.",
+                        field="items")
                 sale_items = item["items"]
                 # Só substitui os itens depois de validar o formato da seção.
-                SaleItem.query.filter_by(store_id=store_id, sale_id=sale_id).delete(synchronize_session=False)
+                SaleItem.query.filter_by(store_id=store_id, sale_id=sale.id).delete(synchronize_session=False)
                 for line in sale_items:
                     if not isinstance(line, dict):
-                        raise SyncError(f"Item inválido na venda {sale_id}.")
-                    product_id = str(line.get("productId") or line.get("product_id") or line.get("id") or "").strip() or None
-                    if product_id and not Product.query.filter_by(id=product_id, store_id=store_id).first():
-                        product_id = None
+                        raise SyncError(f"Item inválido na venda {sale_id}.",
+                                        field="items")
+                    product_external = str(line.get("productId") or line.get("product_id") or line.get("id") or "").strip() or None
+                    product_row = find_row(Product, product_external) \
+                        if product_external else None
+                    product_id = product_row.id if product_row else None
                     qty = as_decimal(line.get("qty", line.get("quantity")), "sale_items.quantity", "0.001")
-                    unit_price = as_decimal(line.get("preco", line.get("unit_price", line.get("price"))), "sale_items.unit_price")
+                    unit_price = as_decimal(line.get("preco", line.get("unit_price", line.get("price"))), "sale_items.unit_price", min_value=0)
                     if qty is None:
-                        raise SyncError(f"Campo obrigatório ausente: sale_items.quantity na venda {sale_id}.")
+                        raise SyncError(f"Campo obrigatório ausente: sale_items.quantity na venda {sale_id}.", field="quantity")
                     if unit_price is None:
-                        raise SyncError(f"Campo obrigatório ausente: sale_items.unit_price na venda {sale_id}.")
+                        raise SyncError(f"Campo obrigatório ausente: sale_items.unit_price na venda {sale_id}.", field="unit_price")
                     discount_percent = as_decimal(line.get("discount", 0), "sale_items.discount", "0.01", Decimal("0.00"))
                     if discount_percent < 0 or discount_percent > 100:
-                        raise SyncError(f"Desconto percentual inválido no item da venda {sale_id}.")
+                        raise SyncError(
+                            f"Desconto percentual inválido no item da venda {sale_id}.",
+                            field="discount")
                     gross_total = (qty * unit_price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                     discount_amount = (gross_total * discount_percent / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                     fallback_total = gross_total - discount_amount
                     line_total = as_decimal(line.get("subtotal", line.get("line_total", fallback_total)), "sale_items.line_total")
-                    product = Product.query.filter_by(id=product_id, store_id=store_id).first() if product_id else None
+                    product = product_row
                     sale_item = SaleItem(
-                        store_id=store_id, sale_id=sale_id, product_id=product_id,
+                        store_id=store_id, sale_id=sale.id, product_id=product_id,
                         product_name=str(line.get("nome") or line.get("name") or (product.nome if product else "Produto não identificado"))[:200],
                         product_code=str(line.get("code") or line.get("codigo") or (product.code if product else ""))[:80] or None,
                         quantity=qty, unit_price=unit_price,
@@ -552,6 +1122,305 @@ def create_app(test_config=None):
                         next_sqlite_item_id += 1
                     db.session.add(sale_item)
 
+            # 6. Pedidos de compra (pedidos/purchaseOrders) e itens.
+            purchase_orders = payload.get("pedidos") or payload.get("purchaseOrders") or []
+            if not isinstance(purchase_orders, list) or len(purchase_orders) > 10000:
+                raise SyncError(
+                    "A seção pedidos precisa ser uma lista de até 10.000 registros.",
+                    section="pedidos", field="pedidos")
+            next_sqlite_po_item_id = (
+                db.session.query(func.max(PurchaseOrderItem.id)).scalar() or 0) + 1
+            for item in purchase_orders:
+                ctx.update(section="pedidos", record_id=None)
+                if not isinstance(item, dict):
+                    raise SyncError("Pedido de compra inválido no snapshot.")
+                order_id = str(item.get("id") or "").strip()
+                ctx["record_id"] = order_id or None
+                if order_id and ("purchase_order", order_id) in tombstoned:
+                    tombstoned_skipped += 1
+                    continue
+                number = as_str(item.get("numero") or item.get("number"),
+                                "pedidos.numero", 40)
+                if not order_id or not number:
+                    raise SyncError("Pedido de compra precisa de id e numero.",
+                                    field="id" if not order_id else "numero")
+                check_id(order_id, 100)
+                check_unique(PurchaseOrder, PurchaseOrder.number, number,
+                             "pedidos.numero", "Número de pedido")
+                supplier_external = str(
+                    item.get("fornecedorId") or item.get("supplierId")
+                    or item.get("supplier_id") or "").strip() or None
+                supplier_row = find_row(Supplier, supplier_external) \
+                    if supplier_external else None
+                supplier_id = supplier_row.id if supplier_row else None
+                order = find_row(PurchaseOrder, order_id)
+                if not order:
+                    order = create_row(PurchaseOrder, order_id,
+                                       number=number, status="rascunho")
+                order.supplier_id = supplier_id
+                order.number = number
+                order.status = str(item.get("status") or "rascunho")[:24]
+                order.created_at = as_datetime(
+                    item.get("dataCriacao") or item.get("created_at"),
+                    "pedidos.dataCriacao")
+                order.sent_at = as_datetime(
+                    item.get("dataEnvio") or item.get("sent_at"),
+                    "pedidos.dataEnvio") if (
+                        item.get("dataEnvio") or item.get("sent_at")) else None
+                order.expected_at = as_datetime(
+                    item.get("prazoEntrega") or item.get("expected_at"),
+                    "pedidos.prazoEntrega") if (
+                        item.get("prazoEntrega") or item.get("expected_at")) else None
+                order.received_at = as_datetime(
+                    item.get("dataRecebimento") or item.get("received_at"),
+                    "pedidos.dataRecebimento") if (
+                        item.get("dataRecebimento")
+                        or item.get("received_at")) else None
+                order.estimated_total = as_decimal(
+                    item.get("totalEstimado", item.get("estimated_total", 0)),
+                    "pedidos.totalEstimado", default=Decimal("0.00"),
+                    min_value=0)
+                order.received_total = as_decimal(
+                    item.get("totalRecebido", item.get("received_total", 0)),
+                    "pedidos.totalRecebido", default=Decimal("0.00"),
+                    min_value=0)
+                order.notes = str(
+                    item.get("observacoes") or item.get("notes") or "") or None
+                order.raw_data = item
+                db.session.flush()
+
+                order_items = item.get("itens", item.get("items"))
+                if not isinstance(order_items, list):
+                    raise SyncError(
+                        f"Itens do pedido {order_id} precisam ser uma lista explícita.",
+                        field="itens")
+                PurchaseOrderItem.query.filter_by(
+                    store_id=store_id, purchase_order_id=order.id
+                ).delete(synchronize_session=False)
+                for line in order_items:
+                    if not isinstance(line, dict):
+                        raise SyncError(f"Item inválido no pedido {order_id}.",
+                                        field="itens")
+                    product_external = str(
+                        line.get("produtoId") or line.get("productId")
+                        or line.get("product_id") or "").strip() or None
+                    product = find_row(Product, product_external) \
+                        if product_external else None
+                    product_id = product.id if product else None
+                    qty_ordered = as_decimal(
+                        line.get("qtdSolicitada",
+                                 line.get("quantity_ordered",
+                                          line.get("qty"))),
+                        "pedidos.itens.qtdSolicitada", "0.001", min_value=0)
+                    unit_cost = as_decimal(
+                        line.get("precoUnitario",
+                                 line.get("unit_cost", line.get("price"))),
+                        "pedidos.itens.precoUnitario", min_value=0)
+                    if qty_ordered is None or unit_cost is None:
+                        raise SyncError(
+                            f"Campo obrigatório ausente em item do pedido {order_id}.",
+                            field=("qtdSolicitada" if qty_ordered is None
+                                   else "precoUnitario"))
+                    po_item = PurchaseOrderItem(
+                        store_id=store_id, purchase_order_id=order.id,
+                        product_id=product_id,
+                        product_name=str(
+                            line.get("produtoNome") or line.get("nome")
+                            or line.get("name")
+                            or (product.nome if product
+                                else "Produto não identificado"))[:200],
+                        unit=str(line.get("unidade") or line.get("unit")
+                                 or "UN")[:20],
+                        quantity_ordered=qty_ordered,
+                        quantity_received=as_decimal(
+                            line.get("qtdRecebida",
+                                     line.get("quantity_received", 0)),
+                            "pedidos.itens.qtdRecebida", "0.001",
+                            Decimal("0.000"), min_value=0),
+                        unit_cost=unit_cost,
+                        suggested_price=as_decimal(
+                            line.get("precoSugerido",
+                                     line.get("suggested_price")),
+                            "pedidos.itens.precoSugerido", min_value=0),
+                        raw_data=line,
+                    )
+                    if db.engine.dialect.name == "sqlite":
+                        po_item.id = next_sqlite_po_item_id
+                        next_sqlite_po_item_id += 1
+                    db.session.add(po_item)
+
+            # 7. Transações de fidelidade. Cliente inexistente nesta loja não
+            # bloqueia o sync: o registro fica no backup JSONB e é contado
+            # como ignorado para reconciliação.
+            fidelity_transactions = payload.get("fidelityTransactions") or []
+            if not isinstance(fidelity_transactions, list) \
+                    or len(fidelity_transactions) > 10000:
+                raise SyncError(
+                    "A seção fidelityTransactions precisa ser uma lista "
+                    "de até 10.000 registros.",
+                    section="fidelityTransactions",
+                    field="fidelityTransactions")
+            fidelity_applied = 0
+            fidelity_skipped = 0
+            for item in fidelity_transactions:
+                ctx.update(section="fidelityTransactions", record_id=None)
+                if not isinstance(item, dict):
+                    raise SyncError("Transação de fidelidade inválida no snapshot.")
+                tx_id = str(item.get("id") or "").strip()
+                ctx["record_id"] = tx_id or None
+                client_id = str(
+                    item.get("clientId") or item.get("clienteId")
+                    or item.get("client_id") or "").strip() or None
+                if not tx_id:
+                    raise SyncError(
+                        "Transação de fidelidade sem identificador.",
+                        field="id")
+                if ("fidelity_transaction", tx_id) in tombstoned:
+                    tombstoned_skipped += 1
+                    continue
+                if client_id and ("client", client_id) in tombstoned:
+                    # Cliente excluído/anonimizado não recebe transação
+                    # nova de snapshot antigo.
+                    tombstoned_skipped += 1
+                    continue
+                client_row = find_row(Client, client_id) if client_id else None
+                if not client_row:
+                    # Órfã continua pulada (Etapa 1), sem validar o resto:
+                    # ela entra num reenvio futuro, quando o cliente existir.
+                    fidelity_skipped += 1
+                    continue
+                client_id = client_row.id
+                check_id(tx_id, 100)
+                sale_external = str(item.get("saleId") or item.get("sale_id")
+                                    or "").strip() or None
+                sale_row = find_row(Sale, sale_external) \
+                    if sale_external else None
+                sale_id = sale_row.id if sale_row else None
+                tx = find_row(FidelityTransaction, tx_id)
+                if not tx:
+                    tx = create_row(
+                        FidelityTransaction, tx_id, client_id=client_id,
+                        transaction_type="earn", points=0)
+                tx.client_id = client_id
+                tx.sale_id = sale_id
+                tx.transaction_type = as_str(
+                    item.get("type") or item.get("tipo")
+                    or item.get("transaction_type"),
+                    "fidelityTransactions.type", 24) or "earn"
+                # Pontos negativos são legítimos aqui (resgate/expiração).
+                tx.points = as_int(
+                    item.get("points", item.get("pontos", 0)),
+                    "fidelityTransactions.points", default=0)
+                tx.description = str(
+                    item.get("description") or item.get("descricao")
+                    or "")[:240] or None
+                tx.expires_at = as_datetime(
+                    item.get("expiresAt") or item.get("expires_at"),
+                    "fidelityTransactions.expiresAt") if (
+                        item.get("expiresAt")
+                        or item.get("expires_at")) else None
+                tx.created_at = as_datetime(
+                    item.get("date") or item.get("createdAt")
+                    or item.get("created_at"),
+                    "fidelityTransactions.date")
+                tx.raw_data = item
+                fidelity_applied += 1
+
+            # 8. Histórico de preços vindo no snapshot. Mesma regra dos
+            # endpoints /api/prices/history: somente admin normaliza;
+            # operador mantém a seção no backup JSONB como pendente.
+            price_history = payload.get("priceHistory") or []
+            if not isinstance(price_history, list) or len(price_history) > 10000:
+                raise SyncError(
+                    "A seção priceHistory precisa ser uma lista "
+                    "de até 10.000 registros.",
+                    section="priceHistory", field="priceHistory")
+            price_applied = 0
+            if user.role == "admin":
+                import hashlib
+                for item in price_history:
+                    ctx.update(section="priceHistory", record_id=None)
+                    if not isinstance(item, dict):
+                        raise SyncError("Cotação inválida no snapshot.")
+                    name = str(item.get("productName") or item.get("title")
+                               or item.get("nome") or "").strip()
+                    price = as_decimal(item.get("price"),
+                                       "priceHistory.price")
+                    if not name or price is None or price <= 0:
+                        raise SyncError(
+                            "Cotação precisa de productName e price maior "
+                            "que zero.",
+                            field="productName" if not name else "price")
+                    record_id = str(item.get("id") or "").strip()
+                    ctx["record_id"] = record_id or None
+                    if record_id:
+                        check_id(record_id, 100)
+                    if not record_id:
+                        # ID determinístico: reenvio do mesmo snapshot não
+                        # duplica cotações legadas sem id.
+                        seed = "|".join([
+                            store_id, name.lower(), str(price),
+                            str(item.get("date") or ""),
+                            str(item.get("store")
+                                or item.get("source") or ""),
+                        ])
+                        record_id = "snap-" + hashlib.sha1(
+                            seed.encode("utf-8")).hexdigest()[:32]
+                    if ("price_history", record_id) in tombstoned:
+                        tombstoned_skipped += 1
+                        continue
+                    if find_row(PriceHistory, record_id):
+                        continue
+                    product_external = str(
+                        item.get("productId") or item.get("product_id")
+                        or "").strip() or None
+                    product_row = find_row(Product, product_external) \
+                        if product_external else None
+                    product_id = product_row.id if product_row else None
+                    source_type = str(
+                        item.get("sourceType") or item.get("source_type")
+                        or "").strip() or None
+                    if source_type not in (
+                            "own_store", "competitor", "supplier",
+                            "market_survey"):
+                        source_type = None
+                    create_row(PriceHistory, record_id,
+                        product_id=product_id,
+                        product_name=name[:200], price=price,
+                        source=str(item.get("store")
+                                   or item.get("source") or "—")[:160],
+                        observed_at=as_datetime(
+                            item.get("date") or item.get("observed_at"),
+                            "priceHistory.date"),
+                        observed_city=str(
+                            item.get("observedCity")
+                            or item.get("observed_city") or "")[:80] or None,
+                        source_type=source_type,
+                        raw_data=item,
+                    )
+                    price_applied += 1
+
+            # Deleções aplicadas depois da extração, na mesma transação:
+            # registro presente no snapshot E na lista de deleções já foi
+            # ignorado acima e agora é soft-deletado; referências de
+            # outros registros ao excluído foram resolvidas para a linha
+            # (histórico preservado) antes da anonimização/liberação.
+            new_version = current_version + 1
+            deletions_applied = []
+            for entity, external_id, client_deleted_at in deletions_to_apply:
+                apply_tombstone(
+                    store_id, entity, external_id,
+                    applied_version=new_version, origin="snapshot",
+                    user_id=user.id,
+                    client_deleted_at=client_deleted_at)
+                deletions_applied.append(
+                    {"entity": entity, "id": external_id})
+
+            # O payload gravado não pode trazer o excluído de volta
+            # para a PWA (GET /api/state): expurga tombstonados da
+            # cópia armazenada. A resposta não muda.
+            strip_tombstoned_from_payload(payload, tombstoned)
+
             # O JSON é mantido como backup remoto na mesma transação das tabelas.
             if state_row:
                 state_row.payload = payload
@@ -560,22 +1429,50 @@ def create_app(test_config=None):
                 state_row = StoreState(store_id=store_id, payload=payload, version=1)
                 db.session.add(state_row)
 
+            # Etapa 2: cada versão aceita vira backup restaurável com
+            # checksum, na mesma transação do sync.
+            from .backup import record_state_history
+            record_state_history(
+                store_id, state_row.version, payload, source="snapshot",
+                user_id=user.id,
+                device_id=str(payload.get("device_id") or "")[:100] or None,
+            )
+
             db.session.commit()
-            pending_sections = [
-                key for key in ("pedidos", "purchaseOrders", "priceHistory", "fidelityTransactions")
-                if payload.get(key)
-            ]
+            # Seções normalizadas acima não são mais pendentes. Preços só
+            # ficam pendentes quando quem sincroniza não é admin.
+            pending_sections = (
+                ["priceHistory"] if price_history and user.role != "admin"
+                else []
+            )
             return jsonify(
                 version=state_row.version,
                 updated_at=state_row.updated_at.isoformat(),
                 relational={"suppliers": len(suppliers), "clients": len(clients),
-                            "products": len(products), "sales": len(sales)},
+                            "products": len(products), "sales": len(sales),
+                            "purchase_orders": len(purchase_orders),
+                            "fidelity_transactions": fidelity_applied,
+                            "fidelity_transactions_skipped": fidelity_skipped,
+                            "price_history": price_applied},
                 pending_sections=pending_sections,
                 backup="store_state",
+                # Ack da Etapa 3: o frontend só limpa da fila local as
+                # deleções listadas aqui. Recusadas (perfil) permanecem
+                # na fila e são reenviadas no próximo sync.
+                deletions_applied=deletions_applied,
+                deletions_rejected=deletions_rejected,
+                tombstoned_skipped=tombstoned_skipped,
             ), 200
         except SyncError as error:
             db.session.rollback()
-            return jsonify(error=error.message, code=error.code), error.status
+            error_body = {"error": error.message, "code": error.code}
+            if error.section is not None:
+                error_body["section"] = error.section
+            if error.record_id is not None:
+                error_body["record_id"] = error.record_id
+            if error.field is not None:
+                error_body["field"] = error.field
+            return jsonify(**error_body), error.status
         except Exception:
             db.session.rollback()
             app.logger.exception("Relational snapshot sync failed")
@@ -617,9 +1514,9 @@ def create_app(test_config=None):
             "Accept-Language": "pt-BR,pt;q=0.9",
             "User-Agent": _BROWSER_USER_AGENT,
         }
-        access_token = os.getenv("MERCADOLIBRE_ACCESS_TOKEN", "").strip()
-        if access_token:
-            headers["Authorization"] = "Bearer " + access_token
+        # Pesquisa pública do catálogo: não usar token OAuth de vendedor.
+        # OAuth só é necessário para recursos privados/em nome de uma conta.
+        # Evita acoplar pesquisa de preços a credenciais pessoais ou globais.
 
         try:
             upstream_request = UrlRequest(url, headers=headers, method="GET")
@@ -789,14 +1686,24 @@ def create_app(test_config=None):
     # Price history (registro de cotações)
     # -----------------------------------------------------------------------
     def serialize_price_history(item):
+        # Etapa 3: a API expõe o external_id (id local do frontend);
+        # a PK interna só aparece em linhas legadas sem external_id.
+        from .models import Product as _Product
         raw = item.raw_data if isinstance(item.raw_data, dict) else {}
+        product_external = None
+        if item.product_id:
+            linked = db.session.get(_Product, item.product_id)
+            product_external = (linked.external_id or linked.id) \
+                if linked else None
         return {
-            "id": item.id,
+            "id": item.external_id or item.id,
             "productName": item.product_name,
             "price": float(item.price),
             "store": item.source or "—",
             "date": item.observed_at.isoformat(),
-            "productId": item.product_id or raw.get("productId") or raw.get("product_id"),
+            # Sem vínculo relacional, preserva o identificador legado
+            # guardado em raw_data (produto só existe no snapshot).
+            "productId": product_external or raw.get("productId") or raw.get("product_id"),
             "source": item.source,
             "observedCity": getattr(item, "observed_city", None),
             "sourceType": getattr(item, "source_type", None),
@@ -825,7 +1732,8 @@ def create_app(test_config=None):
                 limit = min(max(int(request.args.get("limit", 200)), 1), 200)
             except (TypeError, ValueError):
                 return jsonify(error="Parâmetro limit inválido."), 400
-            query = PriceHistory.query.filter_by(store_id=user.store_id)
+            query = PriceHistory.query.filter_by(store_id=user.store_id) \
+                .filter(PriceHistory.deleted_at.is_(None))
             items = query.order_by(PriceHistory.observed_at.desc()).limit(limit).all()
             serialized = [serialize_price_history(item) for item in items]
             product_id = request.args.get("product_id")
@@ -835,9 +1743,20 @@ def create_app(test_config=None):
 
         if request.method == "DELETE":
             try:
-                PriceHistory.query.filter_by(store_id=user.store_id).delete(synchronize_session=False)
+                from .tombstones import (apply_tombstone,
+                                         current_state_version)
+                rows = PriceHistory.query.filter_by(
+                    store_id=user.store_id).filter(
+                    PriceHistory.deleted_at.is_(None)).all()
+                version = current_state_version(user.store_id)
+                for row in rows:
+                    apply_tombstone(
+                        user.store_id, "price_history",
+                        row.external_id or row.id,
+                        applied_version=version, origin="crud",
+                        user_id=user.id)
                 db.session.commit()
-                return jsonify(deleted=True), 200
+                return jsonify(deleted=True, count=len(rows)), 200
             except Exception:
                 db.session.rollback()
                 app.logger.exception("Price history clear failed")
@@ -869,16 +1788,21 @@ def create_app(test_config=None):
                     record_id = str(uuid.uuid4())
                 if len(record_id) > 100:
                     return jsonify(error="Identificador da cotação inválido."), 400
-                if PriceHistory.query.filter_by(store_id=user.store_id, id=record_id).first():
+                from .tombstones import (find_by_external,
+                                         new_internal_id, tombstone_keys)
+                if ("price_history", record_id) in \
+                        tombstone_keys(user.store_id):
+                    continue
+                if find_by_external(PriceHistory, user.store_id,
+                                    record_id):
                     continue
 
                 raw = dict(entry)
                 requested_product_id = str(entry.get("productId") or "").strip() or None
                 linked_product = None
                 if requested_product_id:
-                    linked_product = Product.query.filter_by(
-                        id=requested_product_id, store_id=user.store_id
-                    ).first()
+                    linked_product = find_by_external(
+                        Product, user.store_id, requested_product_id)
 
                 source = str(entry.get("source") or entry.get("store") or "—").strip()[:160]
                 try:
@@ -895,7 +1819,8 @@ def create_app(test_config=None):
                     return jsonify(error=f"sourceType inválido. Use: {sorted(_SOURCE_TYPES)}"), 400
 
                 db.session.add(PriceHistory(
-                    id=record_id,
+                    id=new_internal_id(PriceHistory, record_id),
+                    external_id=record_id,
                     store_id=user.store_id,
                     product_id=linked_product.id if linked_product else None,
                     product_name=name,
@@ -924,7 +1849,9 @@ def create_app(test_config=None):
             return jsonify(error="Sessão inválida."), 401
         if user.role != "admin":
             return jsonify(error="Acesso restrito a administradores."), 403
-        item = PriceHistory.query.filter_by(id=history_id, store_id=user.store_id).first()
+        from .tombstones import find_by_external
+        item = find_by_external(PriceHistory, user.store_id, history_id,
+                                include_deleted=False)
         if not item:
             return jsonify(error="Cotação não encontrada."), 404
         if request.method == "PUT":
@@ -934,11 +1861,12 @@ def create_app(test_config=None):
             product_id = str(body.get("productId") or "").strip()
             if not product_id:
                 return jsonify(error="Selecione um produto válido."), 400
-            product = Product.query.filter_by(id=product_id, store_id=user.store_id).first()
+            product = find_by_external(Product, user.store_id, product_id,
+                                       include_deleted=False)
             if not product:
                 return jsonify(error="Produto não encontrado nesta loja."), 404
             raw = dict(item.raw_data or {})
-            raw["productId"] = product.id
+            raw["productId"] = product.external_id or product.id
             raw["linkedProductName"] = product.nome
             item.product_id = product.id
             item.raw_data = raw
@@ -959,12 +1887,19 @@ def create_app(test_config=None):
             return jsonify(error="Sessão inválida."), 401
         if user.role != "admin":
             return jsonify(error="Acesso restrito a administradores."), 403
-        item = PriceHistory.query.filter_by(id=history_id, store_id=user.store_id).first()
+        from .tombstones import (apply_tombstone,
+                                 current_state_version,
+                                 find_by_external)
+        item = find_by_external(PriceHistory, user.store_id, history_id)
         if not item:
             return jsonify(error="Cotação não encontrada."), 404
-        db.session.delete(item)
+        already = item.deleted_at is not None
+        apply_tombstone(user.store_id, "price_history",
+                        item.external_id or item.id,
+                        applied_version=current_state_version(user.store_id),
+                        origin="crud", user_id=user.id)
         db.session.commit()
-        return jsonify(deleted=True), 200
+        return jsonify(deleted=True, already_deleted=already), 200
 
     # -----------------------------------------------------------------------
     # Média por produto (agregação simples)
@@ -999,6 +1934,7 @@ def create_app(test_config=None):
             )
             .filter(
                 PriceHistory.store_id == user.store_id,
+                PriceHistory.deleted_at.is_(None),
                 PriceHistory.observed_at >= since,
                 func.lower(PriceHistory.product_name).like(pattern),
             )
@@ -1079,6 +2015,7 @@ def create_app(test_config=None):
             .join(Store, Store.id == PriceHistory.store_id)
             .filter(
                 PriceHistory.store_id == user.store_id,
+                PriceHistory.deleted_at.is_(None),
                 PriceHistory.observed_at >= since,
                 func.lower(PriceHistory.product_name).like(f"%{product.lower()}%"),
                 region_expr.isnot(None),
@@ -1236,6 +2173,312 @@ def create_app(test_config=None):
         ), 200
 
     # -----------------------------------------------------------------------
+    # Backup JSONB versionado (Etapa 2) — somente admin
+    # -----------------------------------------------------------------------
+    def _admin_user_or_403():
+        user = authenticated_user()
+        if not user:
+            return None, (jsonify(error="Sessão inválida."), 401)
+        if user.role != "admin":
+            return None, (jsonify(
+                error="Acesso restrito a administradores."), 403)
+        return user, None
+
+    # -----------------------------------------------------------------------
+    # Gestão de usuários (MVP) — somente admin, restrita à própria loja
+    # -----------------------------------------------------------------------
+    def _target_user_or_404(admin, user_id):
+        """Usuário da loja do admin; de outra loja é 404 (invisível)."""
+        target = User.query.filter_by(
+            id=user_id, store_id=admin.store_id).first()
+        if not target:
+            return None, (jsonify(
+                error="Usuário não encontrado."), 404)
+        return target, None
+
+    def _active_admin_count(store_id):
+        return User.query.filter_by(
+            store_id=store_id, role="admin", active=True).count()
+
+    @app.get("/api/admin/users")
+    @jwt_required()
+    def list_users():
+        admin, error = _admin_user_or_403()
+        if error:
+            return error
+        rows = (User.query.filter_by(store_id=admin.store_id)
+                .order_by(User.username).all())
+        store_name = _store_name(admin.store_id)
+        return jsonify(
+            store={"id": admin.store_id, "name": store_name},
+            users=[serialize_user(u, store_name) for u in rows]), 200
+
+    @app.post("/api/admin/users")
+    @jwt_required()
+    def create_user_admin():
+        """Cria usuário na loja do admin com senha temporária.
+
+        A temporária volta uma única vez nesta resposta (mostrar e
+        entregar ao funcionário); o primeiro login exige a troca.
+        """
+        from .users import (generate_temporary_password,
+                            normalize_username, validate_username)
+        admin, error = _admin_user_or_403()
+        if error:
+            return error
+        body = request.get_json(silent=True) or {}
+        username = normalize_username(body.get("username"))
+        name = str(body.get("name") or body.get("nome") or "").strip()
+        email = str(body.get("email") or "").strip() or None
+        role = str(body.get("role") or "operador").strip().lower()
+        username_error = validate_username(username)
+        if username_error:
+            return jsonify(error=username_error), 400
+        if not name or len(name) > 160:
+            return jsonify(error="Informe o nome do usuário."), 400
+        if email and (len(email) > 254 or "@" not in email):
+            return jsonify(error="E-mail inválido."), 400
+        if role not in ("admin", "operador"):
+            return jsonify(
+                error="Perfil inválido: use admin ou operador."), 400
+        if User.query.filter_by(store_id=admin.store_id,
+                                username=username).first():
+            return jsonify(
+                error="Já existe usuário com esse login nesta loja.",
+                code="USERNAME_TAKEN"), 409
+        temporary = generate_temporary_password()
+        user = User(store_id=admin.store_id, username=username,
+                    name=name, email=email, role=role, active=True,
+                    must_change_password=True,
+                    password_hash=generate_password_hash(temporary))
+        db.session.add(user)
+        db.session.commit()
+        return jsonify(
+            user=serialize_user(user, _store_name(admin.store_id)),
+            temporary_password=temporary), 201
+
+    @app.patch("/api/admin/users/<string:user_id>")
+    @jwt_required()
+    def update_user_admin(user_id):
+        """Edita nome/e-mail/papel e ativa/desativa.
+
+        Proteções: admin não desativa nem rebaixa a si mesmo, e o
+        último admin ativo da loja não pode ser desativado/rebaixado
+        (a loja nunca fica sem quem administre). Desativar corta o
+        acesso na hora, mesmo com JWT válido (estado vem do banco).
+        """
+        admin, error = _admin_user_or_403()
+        if error:
+            return error
+        target, error = _target_user_or_404(admin, user_id)
+        if error:
+            return error
+        body = request.get_json(silent=True) or {}
+        if "name" in body or "nome" in body:
+            name = str(body.get("name") or body.get("nome")
+                       or "").strip()
+            if not name or len(name) > 160:
+                return jsonify(error="Informe o nome do usuário."), 400
+            target.name = name
+        if "email" in body:
+            email = str(body.get("email") or "").strip() or None
+            if email and (len(email) > 254 or "@" not in email):
+                return jsonify(error="E-mail inválido."), 400
+            target.email = email
+        new_role = target.role
+        if "role" in body:
+            new_role = str(body.get("role") or "").strip().lower()
+            if new_role not in ("admin", "operador"):
+                return jsonify(
+                    error="Perfil inválido: use admin ou operador."), 400
+        new_active = target.active
+        if "active" in body:
+            if not isinstance(body["active"], bool):
+                return jsonify(
+                    error="active deve ser verdadeiro ou falso."), 400
+            new_active = body["active"]
+        demoting = target.role == "admin" and new_role != "admin"
+        deactivating = target.active and not new_active
+        if target.id == admin.id and deactivating:
+            return jsonify(
+                error="Você não pode desativar o próprio usuário.",
+                code="SELF_DEACTIVATION"), 403
+        if target.id == admin.id and demoting:
+            return jsonify(
+                error="Você não pode rebaixar o próprio perfil.",
+                code="SELF_DEMOTION"), 403
+        if (demoting or deactivating) and target.role == "admin" \
+                and target.active \
+                and _active_admin_count(admin.store_id) <= 1:
+            return jsonify(
+                error="A loja precisa de ao menos um administrador "
+                      "ativo.",
+                code="LAST_ACTIVE_ADMIN"), 403
+        target.role = new_role
+        target.active = new_active
+        db.session.commit()
+        return jsonify(user=serialize_user(
+            target, _store_name(admin.store_id))), 200
+
+    @app.post("/api/admin/users/<string:user_id>/reset-password")
+    @jwt_required()
+    def reset_user_password(user_id):
+        """Redefine a senha: temporária nova + troca obrigatória.
+
+        Também destrava usuário restaurado de backup (senha
+        placeholder). Sessões existentes do usuário ficam limitadas
+        à troca de senha até ele entrar com a temporária e trocá-la.
+        A temporária volta uma única vez nesta resposta.
+        """
+        from .users import generate_temporary_password
+        admin, error = _admin_user_or_403()
+        if error:
+            return error
+        target, error = _target_user_or_404(admin, user_id)
+        if error:
+            return error
+        if target.id == admin.id:
+            return jsonify(
+                error="Para a sua própria senha, use a troca de "
+                      "senha informando a senha atual.",
+                code="SELF_RESET"), 403
+        temporary = generate_temporary_password()
+        target.password_hash = generate_password_hash(temporary)
+        target.must_change_password = True
+        db.session.commit()
+        return jsonify(
+            user=serialize_user(target, _store_name(admin.store_id)),
+            temporary_password=temporary), 200
+
+    def _backup_metadata(backup):
+        return {
+            "id": backup.id, "store_id": backup.store_id,
+            "schema_version": backup.schema_version,
+            "source": backup.source,
+            "checksum_sha256": backup.checksum_sha256,
+            "table_counts": backup.table_counts,
+            "created_by": backup.created_by,
+            "created_at": backup.created_at.isoformat()
+            if backup.created_at else None,
+        }
+
+    @app.post("/api/admin/backup")
+    @jwt_required()
+    def create_backup():
+        """Exporta todas as tabelas da loja para um backup JSONB versionado."""
+        user, error = _admin_user_or_403()
+        if error:
+            return error
+        from .backup import create_store_backup
+        backup = create_store_backup(user.store_id, source="manual",
+                                     created_by=user.id)
+        db.session.commit()
+        return jsonify(backup=_backup_metadata(backup)), 201
+
+    @app.get("/api/admin/backups")
+    @jwt_required()
+    def list_backups():
+        user, error = _admin_user_or_403()
+        if error:
+            return error
+        from .models import StoreBackup
+        rows = (StoreBackup.query.filter_by(store_id=user.store_id)
+                .order_by(StoreBackup.created_at.desc()).limit(100).all())
+        return jsonify(backups=[_backup_metadata(b) for b in rows]), 200
+
+    @app.get("/api/admin/backups/<string:backup_id>")
+    @jwt_required()
+    def download_backup(backup_id):
+        """Documento completo do backup (para guardar fora do servidor)."""
+        user, error = _admin_user_or_403()
+        if error:
+            return error
+        from .models import StoreBackup
+        backup = StoreBackup.query.filter_by(
+            id=backup_id, store_id=user.store_id).first()
+        if not backup:
+            return jsonify(error="Backup não encontrado."), 404
+        return jsonify(backup=_backup_metadata(backup),
+                       document=backup.document), 200
+
+    @app.post("/api/admin/backups/<string:backup_id>/restore")
+    @jwt_required()
+    def restore_backup(backup_id):
+        """Restaura um backup. Dry-run é o padrão.
+
+        Aplicar de verdade exige ``{"dry_run": false,
+        "confirm": "RESTAURAR"}`` e gera antes um backup do estado atual
+        (source="pre-restore"), na mesma transação.
+        """
+        user, error = _admin_user_or_403()
+        if error:
+            return error
+        from .backup import (BackupError, create_store_backup,
+                             record_state_history,
+                             restore_backup_document)
+        from .models import StoreBackup, StoreState
+        backup = StoreBackup.query.filter_by(
+            id=backup_id, store_id=user.store_id).first()
+        if not backup:
+            return jsonify(error="Backup não encontrado."), 404
+        body = request.get_json(silent=True) or {}
+        dry_run = body.get("dry_run", True)
+        if not isinstance(dry_run, bool):
+            return jsonify(error="dry_run deve ser booleano."), 400
+        if not dry_run and body.get("confirm") != "RESTAURAR":
+            return jsonify(
+                error='Restauração real exige confirm="RESTAURAR". '
+                      "Rode o dry-run primeiro.",
+                code="RESTORE_CONFIRMATION_REQUIRED"), 400
+        try:
+            pre_restore_id = None
+            if not dry_run:
+                pre = create_store_backup(user.store_id,
+                                          source="pre-restore",
+                                          created_by=user.id)
+                pre_restore_id = pre.id
+            report = restore_backup_document(
+                backup.document, user.store_id, dry_run=dry_run)
+            if not dry_run:
+                state = StoreState.query.filter_by(
+                    store_id=user.store_id).first()
+                if state:
+                    record_state_history(
+                        user.store_id, state.version, state.payload,
+                        source="restore", user_id=user.id)
+                db.session.commit()
+            report["backup_id"] = backup.id
+            report["pre_restore_backup_id"] = pre_restore_id
+            return jsonify(report=report), 200
+        except BackupError as exc:
+            db.session.rollback()
+            return jsonify(error=exc.message, code=exc.code), 422
+        except Exception:
+            db.session.rollback()
+            app.logger.exception("Backup restore failed")
+            return jsonify(error="Falha ao restaurar backup; "
+                                 "nenhuma alteração foi aplicada.",
+                           code="BACKUP_RESTORE_FAILED"), 500
+
+    @app.get("/api/admin/state-history")
+    @jwt_required()
+    def list_state_history():
+        """Versões do snapshot guardadas (metadados, sem payload)."""
+        user, error = _admin_user_or_403()
+        if error:
+            return error
+        from .models import StoreStateHistory
+        rows = (StoreStateHistory.query.filter_by(store_id=user.store_id)
+                .order_by(StoreStateHistory.version.desc())
+                .limit(100).all())
+        return jsonify(history=[{
+            "id": r.id, "version": r.version, "source": r.source,
+            "checksum_sha256": r.checksum_sha256,
+            "device_id": r.device_id, "user_id": r.user_id,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        } for r in rows]), 200
+
+    # -----------------------------------------------------------------------
     # State (key-value JSON com versionamento)
     # -----------------------------------------------------------------------
     @app.get("/api/state")
@@ -1251,43 +2494,25 @@ def create_app(test_config=None):
     @app.put("/api/state")
     @jwt_required()
     def put_state():
-        body = request.get_json(silent=True) or {}
-        payload = body.get("state")
-        expected = body.get("version")
-        if (not isinstance(payload, dict) or not isinstance(expected, int)
-                or isinstance(expected, bool) or expected < 0):
-            return jsonify(error="Envie state (objeto) e version (inteiro)."), 400
-        store_id = current_store_id()
-        if not store_id:
-            return jsonify(error="Sessão inválida."), 401
+        """Rota legada descontinuada (410 Gone).
 
-        store = Store.query.filter_by(id=store_id).with_for_update().first()
-        if not store:
-            return jsonify(error="Loja não encontrada."), 401
-        row = StoreState.query.filter_by(store_id=store_id).with_for_update().first()
-        current_version = row.version if row else 0
-        if expected != current_version:
-            return jsonify(error="O estado remoto foi alterado em outra sessão.",
-                           code="VERSION_CONFLICT", version=current_version,
-                           state=row.payload if row else None), 409
-        if row:
-            row.payload = payload
-            row.version += 1
-        else:
-            row = StoreState(store_id=store_id, payload=payload, version=1)
-            db.session.add(row)
-        try:
-            db.session.commit()
-        except Exception:
-            db.session.rollback()
-            current = StoreState.query.filter_by(store_id=store_id).first()
-            if current and current.version != expected:
-                return jsonify(error="O estado remoto foi alterado em outra sessão.",
-                               code="VERSION_CONFLICT", version=current.version,
-                               state=current.payload), 409
-            app.logger.exception("State save failed")
-            return jsonify(error="Não foi possível salvar no banco."), 500
-        return jsonify(version=row.version, updated_at=row.updated_at.isoformat()), 200
+        Gravava só o payload JSON, sem normalizar para as tabelas
+        relacionais e sem restrição por perfil: uma porta lateral que
+        dessincronizava snapshot x relacional (análise 2026-12-16,
+        §5/§7 item 5). Nenhum chamador no frontend (grep em js/ e
+        index.html: só GET /api/state é usado, e ele permanece intacto).
+        Escrita é exclusivamente via PUT /api/sync/snapshot, que mantém
+        lock, barreira de versão (409) e histórico da Etapa 2.
+        Autenticação continua exigida: sem sessão válida é 401, como antes.
+        """
+        if not current_store_id():
+            return jsonify(error="Sessão inválida."), 401
+        return jsonify(
+            error="PUT /api/state foi descontinuado e não grava mais o "
+                  "estado. Envie o snapshot para PUT /api/sync/snapshot.",
+            code="STATE_PUT_DEPRECATED",
+            replacement="/api/sync/snapshot",
+        ), 410
 
     # -----------------------------------------------------------------------
     # Error handlers
@@ -1304,51 +2529,209 @@ def create_app(test_config=None):
     # -----------------------------------------------------------------------
     # CLI
     # -----------------------------------------------------------------------
+    import click
+
+    def _resolve_store_cli(store_hint):
+        """Loja por id ou nome exato (sem diferenciar maiúsculas).
+
+        Sem dica: só resolve se houver exatamente uma loja — com
+        mais de uma, lista as opções e exige --store (nunca cria na
+        loja errada em silêncio, como o create-user antigo fazia).
+        """
+        stores = Store.query.order_by(Store.created_at).all()
+        if not stores:
+            raise SystemExit(
+                "Crie primeiro o administrador com flask create-admin.")
+        if store_hint:
+            hint = store_hint.strip()
+            matches = [s for s in stores
+                       if s.id == hint
+                       or s.name.lower() == hint.lower()]
+            if not matches:
+                raise SystemExit(
+                    f"Loja não encontrada: {hint!r}. Lojas: "
+                    + "; ".join(f"{s.name} ({s.id})" for s in stores))
+            if len(matches) > 1:
+                raise SystemExit(
+                    "Mais de uma loja com esse nome; use --store com "
+                    "o id: " + "; ".join(
+                        f"{s.name} ({s.id})" for s in matches))
+            return matches[0]
+        if len(stores) == 1:
+            return stores[0]
+        raise SystemExit(
+            "Há mais de uma loja; informe --store com o nome ou id: "
+            + "; ".join(f"{s.name} ({s.id})" for s in stores))
+
     @app.cli.command("create-admin")
     def create_admin():
-        """Create the first store and administrator from interactive prompts."""
+        """Cria a primeira loja e o administrador (interativo)."""
         import getpass
         from sqlalchemy import select
         if db.session.scalar(select(User.id).limit(1)):
-            raise SystemExit("Já existe usuário cadastrado. Crie usuários adicionais pelo comando create-user.")
+            raise SystemExit(
+                "Já existe usuário cadastrado. Use create-user para "
+                "usuários e create-store para uma nova loja.")
         store_name = input("Nome do mercado: ").strip()
         city = input("Cidade da loja (ex: Franca): ").strip() or None
         username = input("Usuário administrador: ").strip().lower()
         name = input("Nome do administrador: ").strip()
         email = input("E-mail (opcional): ").strip() or None
         password = getpass.getpass("Senha (mínimo 12 caracteres): ")
-        if not store_name or not username or not name or len(password) < 12:
-            raise SystemExit("Mercado, usuário e nome são obrigatórios; senha deve ter ao menos 12 caracteres.")
+        if not store_name or not username or not name \
+                or len(password) < 12:
+            raise SystemExit(
+                "Mercado, usuário e nome são obrigatórios; senha "
+                "deve ter ao menos 12 caracteres.")
         store = Store(name=store_name, city=city)
         db.session.add(store)
         db.session.flush()
-        db.session.add(User(store_id=store.id, username=username, name=name, email=email,
-                            password_hash=generate_password_hash(password), role="admin"))
+        db.session.add(User(
+            store_id=store.id, username=username, name=name,
+            email=email,
+            password_hash=generate_password_hash(password),
+            role="admin"))
         db.session.commit()
-        print("Administrador criado para o mercado:", store.name, "—", store.city or "(sem cidade)")
+        print("Administrador criado para o mercado:", store.name,
+              "—", store.city or "(sem cidade)", f"({store.id})")
+
+    @app.cli.command("create-store")
+    @click.option("--name", "store_name", default=None,
+                  help="Nome da nova loja.")
+    @click.option("--city", default=None, help="Cidade da loja.")
+    @click.option("--username", default=None,
+                  help="Login do administrador (pode repetir o de "
+                       "outra loja, ex.: admin).")
+    @click.option("--admin-name", default=None,
+                  help="Nome do administrador.")
+    @click.option("--email", default=None, help="E-mail (opcional).")
+    def create_store(store_name, city, username, admin_name, email):
+        """Cria uma loja adicional com seu administrador.
+
+        O username pode ser o mesmo de outra loja (ex.: admin nas
+        duas): o login desambigua pela senha e, se ela também for a
+        mesma, pelo campo Loja. Senha é pedida sem eco (getpass).
+        """
+        import getpass
+        store_name = (store_name
+                      or input("Nome do mercado: ")).strip()
+        city = (city if city is not None
+                else input("Cidade da loja (ex: Franca): ")).strip() \
+            or None
+        username = (username
+                    or input("Usuário administrador: ")).strip().lower()
+        admin_name = (admin_name
+                      or input("Nome do administrador: ")).strip()
+        email = (email if email is not None
+                 else input("E-mail (opcional): ")).strip() or None
+        password = getpass.getpass("Senha (mínimo 12 caracteres): ")
+        if not store_name or not username or not admin_name \
+                or len(password) < 12:
+            raise SystemExit(
+                "Mercado, usuário e nome são obrigatórios; senha "
+                "deve ter ao menos 12 caracteres.")
+        store = Store(name=store_name, city=city)
+        db.session.add(store)
+        db.session.flush()
+        db.session.add(User(
+            store_id=store.id, username=username, name=admin_name,
+            email=email,
+            password_hash=generate_password_hash(password),
+            role="admin"))
+        db.session.commit()
+        print("Loja criada:", store.name, f"({store.id})",
+              "— administrador:", username)
 
     @app.cli.command("create-user")
-    def create_user():
-        """Create an operator account for the existing store."""
+    @click.option("--store", "store_hint", default=None,
+                  help="Nome exato ou id da loja. Obrigatório se "
+                       "houver mais de uma loja.")
+    @click.option("--username", default=None, help="Login novo.")
+    @click.option("--name", default=None, help="Nome do usuário.")
+    @click.option("--email", default=None, help="E-mail (opcional).")
+    @click.option("--role", default=None,
+                  type=click.Choice(["operador", "admin"]),
+                  help="Perfil (padrão: operador).")
+    @click.option("--temporary-password", is_flag=True,
+                  help="Gera senha temporária (mostrada uma vez) "
+                       "com troca obrigatória no primeiro login, "
+                       "em vez de pedir a senha.")
+    def create_user(store_hint, username, name, email, role,
+                    temporary_password):
+        """Cria usuário numa loja (ver --store)."""
         import getpass
-        from sqlalchemy import select
-        store = db.session.scalar(select(Store).order_by(Store.created_at).limit(1))
-        if not store:
-            raise SystemExit("Crie primeiro o administrador com flask create-admin.")
-        username = input("Usuário novo: ").strip().lower()
-        name = input("Nome: ").strip()
-        email = input("E-mail (opcional): ").strip() or None
-        role = input("Perfil [operador/admin] (operador): ").strip().lower() or "operador"
-        password = getpass.getpass("Senha (mínimo 12 caracteres): ")
-        if role not in ("admin", "operador") or len(password) < 12:
-            raise SystemExit("Perfil inválido ou senha menor que 12 caracteres.")
-        db.session.add(User(store_id=store.id, username=username, name=name, email=email,
-                            password_hash=generate_password_hash(password), role=role))
-        try:
-            db.session.commit()
-        except Exception:
-            db.session.rollback()
-            raise SystemExit("Usuário duplicado ou falha ao salvar.")
-        print("Usuário criado:", username)
+        from .users import (generate_temporary_password,
+                            normalize_username, validate_username)
+        store = _resolve_store_cli(store_hint)
+        username = normalize_username(
+            username or input("Usuário novo: "))
+        name = (name or input("Nome: ")).strip()
+        email = (email if email is not None
+                 else input("E-mail (opcional): ")).strip() or None
+        role = (role or input(
+            "Perfil [operador/admin] (operador): ")
+            .strip().lower() or "operador")
+        username_error = validate_username(username)
+        if username_error or not name \
+                or role not in ("admin", "operador"):
+            raise SystemExit(username_error or "Nome obrigatório e "
+                             "perfil deve ser admin ou operador.")
+        if User.query.filter_by(store_id=store.id,
+                                username=username).first():
+            raise SystemExit(
+                f"Já existe usuário {username!r} na loja "
+                f"{store.name!r}.")
+        temporary = None
+        if temporary_password:
+            temporary = generate_temporary_password()
+            password = temporary
+        else:
+            password = getpass.getpass(
+                "Senha (mínimo 12 caracteres): ")
+            if len(password) < 12:
+                raise SystemExit(
+                    "Senha menor que 12 caracteres.")
+        db.session.add(User(
+            store_id=store.id, username=username, name=name,
+            email=email, role=role,
+            must_change_password=bool(temporary),
+            password_hash=generate_password_hash(password)))
+        db.session.commit()
+        print("Usuário criado:", username, "na loja", store.name)
+        if temporary:
+            print("Senha temporária (mostrada uma única vez, troca "
+                  "obrigatória no primeiro login):", temporary)
+
+    @app.cli.command("reset-password")
+    @click.option("--store", "store_hint", default=None,
+                  help="Nome exato ou id da loja. Obrigatório se "
+                       "houver mais de uma loja.")
+    @click.option("--username", required=True,
+                  help="Login cuja senha será redefinida.")
+    def reset_password_cli(store_hint, username):
+        """Redefine a senha gerando temporária (troca obrigatória).
+
+        Saída de emergência do servidor: destrava inclusive o admin
+        único cuja senha foi travada por restauração de backup e
+        que, por isso, não consegue usar a tela de usuários.
+        """
+        from .users import generate_temporary_password, \
+            normalize_username
+        store = _resolve_store_cli(store_hint)
+        user = User.query.filter_by(
+            store_id=store.id,
+            username=normalize_username(username)).first()
+        if not user:
+            raise SystemExit(
+                f"Usuário {username!r} não encontrado na loja "
+                f"{store.name!r}.")
+        temporary = generate_temporary_password()
+        user.password_hash = generate_password_hash(temporary)
+        user.must_change_password = True
+        db.session.commit()
+        print("Senha redefinida para", user.username, "na loja",
+              store.name)
+        print("Senha temporária (mostrada uma única vez, troca "
+              "obrigatória no primeiro login):", temporary)
 
     return app

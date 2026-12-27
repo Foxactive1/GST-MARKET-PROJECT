@@ -118,6 +118,22 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(result["results"][0]["title"], "Arroz 5kg")
         self.assertEqual(result["results"][0]["seller"]["nickname"], "Vendedor 42")
         self.assertIn("sites/MLB/search", mocked.call_args.args[0].full_url)
+        self.assertNotIn("Authorization", mocked.call_args.args[0].headers)
+
+    def test_public_price_search_does_not_depend_on_oauth_token(self):
+        token = self._token()
+        upstream = MagicMock()
+        upstream.__enter__.return_value.read.return_value = json.dumps({"results": []}).encode("utf-8")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MERCADOLIBRE_ACCESS_TOKEN", None)
+            with patch("backend.urlopen", return_value=upstream) as mocked:
+                response = self.client.get(
+                    "/api/price-search?q=cafe",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+        self.assertEqual(response.status_code, 200)
+        request_headers = {k.lower(): v for k, v in mocked.call_args.args[0].headers.items()}
+        self.assertNotIn("authorization", request_headers)
 
     def test_price_search_preserves_upstream_403_diagnostics_without_exposing_token(self):
         from io import BytesIO
@@ -385,14 +401,20 @@ class ApiTestCase(unittest.TestCase):
             "/api/price-search?q=arroz", headers=headers
         ).status_code, 401)
 
-    def test_state_rejects_boolean_version(self):
+    def test_state_put_is_deprecated_gone(self):
+        # PUT /api/state foi descontinuado (410): não grava payload sem
+        # normalizar. Escrita é via PUT /api/sync/snapshot. O corpo nem
+        # é validado (version booleana incluída); GET segue intacto.
         token = self._token()
         response = self.client.put(
             "/api/state",
             headers={"Authorization": f"Bearer {token}"},
             json={"state": {}, "version": True},
         )
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 410)
+        self.assertEqual(response.get_json()["code"], "STATE_PUT_DEPRECATED")
+        self.assertEqual(response.get_json()["replacement"],
+                         "/api/sync/snapshot")
 
     def test_state_requires_auth_and_uses_optimistic_version(self):
         self.assertEqual(self.client.get("/api/state").status_code, 401)
@@ -402,19 +424,17 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(initial["version"], 0)
         self.assertIsNone(initial["state"])
 
+        # PUT legado descontinuado: 410 e nada é gravado (versão segue 0).
+        # O 409 de versão agora é exercitado no /api/sync/snapshot
+        # (test_sync_fixes.py).
         saved = self.client.put("/api/state", headers=headers, json={
             "state": {"clients": [{"id": "c1", "nome": "Ana"}]},
             "version": 0,
         })
-        self.assertEqual(saved.status_code, 200)
-        self.assertEqual(saved.get_json()["version"], 1)
-
-        stale = self.client.put("/api/state", headers=headers, json={
-            "state": {"clients": []}, "version": 0,
-        })
-        self.assertEqual(stale.status_code, 409)
-        self.assertEqual(stale.get_json()["code"], "VERSION_CONFLICT")
-        self.assertEqual(stale.get_json()["state"]["clients"][0]["nome"], "Ana")
+        self.assertEqual(saved.status_code, 410)
+        after = self.client.get("/api/state", headers=headers).get_json()
+        self.assertEqual(after["version"], 0)
+        self.assertIsNone(after["state"])
 
 
     def test_relational_snapshot_sync_persists_entities_and_is_idempotent(self):
@@ -650,6 +670,106 @@ class ApiTestCase(unittest.TestCase):
             sale = Sale.query.filter_by(id="sale-old-session").one()
             self.assertIsNone(sale.cashier_session_id)
             self.assertEqual(sale.raw_data["cashierSession"], "historical-session-not-imported")
+
+
+    def test_snapshot_normalizes_orders_fidelity_prices_and_categories(self):
+        token = self._token()
+        headers = {"Authorization": f"Bearer {token}"}
+        snapshot = {
+            "suppliers": [{"id": "sup-1", "nome": "Fornecedor Um"}],
+            "clients": [{"id": "cli-1", "nome": "Cliente Um", "points": 30}],
+            "products": [{"id": "prod-1", "nome": "Arroz 5kg",
+                          "code": "789111", "categoria": "Mercearia",
+                          "preco": 25.90, "qtd": 10,
+                          "supplierId": "sup-1"}],
+            "pedidos": [{
+                "id": "ped-1", "numero": "PC-2026-0001",
+                "fornecedorId": "sup-1", "status": "recebido",
+                "dataCriacao": "2026-12-10T10:00:00Z",
+                "dataRecebimento": "2026-12-11T10:00:00Z",
+                "totalEstimado": 180.00, "totalRecebido": 180.00,
+                "itens": [{"produtoId": "prod-1",
+                           "produtoNome": "Arroz 5kg", "unidade": "UN",
+                           "qtdSolicitada": 10, "qtdRecebida": 10,
+                           "precoUnitario": 18.00,
+                           "precoSugerido": 17.50}],
+            }],
+            "fidelityTransactions": [
+                {"id": "fid-1", "clientId": "cli-1", "type": "earn",
+                 "points": 25, "description": "Compra",
+                 "date": "2026-12-11T12:00:00Z"},
+                {"id": "fid-orfa", "clientId": "cli-inexistente",
+                 "type": "earn", "points": 5},
+            ],
+            "priceHistory": [{"productName": "Arroz 5kg", "price": 24.90,
+                              "store": "Mercado Livre",
+                              "date": "2026-12-10T10:00:00Z",
+                              "productId": "prod-1"}],
+        }
+        first = self.client.put("/api/sync/snapshot", headers=headers,
+                                json={"state": snapshot, "version": 0})
+        self.assertEqual(first.status_code, 200, first.get_json())
+        self.assertEqual(first.get_json()["pending_sections"], [])
+        self.assertEqual(
+            first.get_json()["relational"]["purchase_orders"], 1)
+        self.assertEqual(
+            first.get_json()["relational"]["fidelity_transactions"], 1)
+        self.assertEqual(
+            first.get_json()["relational"]
+            ["fidelity_transactions_skipped"], 1)
+        self.assertEqual(
+            first.get_json()["relational"]["price_history"], 1)
+
+        second = self.client.put("/api/sync/snapshot", headers=headers,
+                                 json={"state": snapshot, "version": 1})
+        self.assertEqual(second.status_code, 200, second.get_json())
+        self.assertEqual(
+            second.get_json()["relational"]["price_history"], 0)
+
+        from backend.models import (Category, FidelityTransaction,
+                                    PriceHistory, Product, PurchaseOrder,
+                                    PurchaseOrderItem)
+        with self.app.app_context():
+            category = Category.query.one()
+            self.assertEqual(category.name, "Mercearia")
+            self.assertEqual(Product.query.one().category_id, category.id)
+            order = PurchaseOrder.query.one()
+            self.assertEqual(order.number, "PC-2026-0001")
+            self.assertEqual(order.status, "recebido")
+            item = PurchaseOrderItem.query.one()
+            self.assertEqual(float(item.quantity_received), 10.0)
+            self.assertEqual(float(item.unit_cost), 18.0)
+            self.assertEqual(FidelityTransaction.query.count(), 1)
+            self.assertEqual(PriceHistory.query.count(), 1)
+            self.assertEqual(PriceHistory.query.one().product_id, "prod-1")
+
+    def test_operator_snapshot_keeps_price_history_pending(self):
+        with self.app.app_context():
+            store = Store.query.first()
+            db.session.add(User(
+                store_id=store.id, username="operador-precos",
+                name="Operador",
+                password_hash=generate_password_hash("senha-de-teste"),
+                role="operador"))
+            db.session.commit()
+        login = self.client.post("/api/auth/login", json={
+            "username": "operador-precos", "password": "senha-de-teste"})
+        headers = {"Authorization":
+                   f"Bearer {login.get_json()['access_token']}"}
+        response = self.client.put("/api/sync/snapshot", headers=headers,
+                                   json={"state": {"priceHistory": [{
+                                       "productName": "Arroz",
+                                       "price": 10.0}]}, "version": 0})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["pending_sections"],
+                         ["priceHistory"])
+        from backend.models import PriceHistory, StoreState
+        with self.app.app_context():
+            self.assertEqual(PriceHistory.query.count(), 0)
+            self.assertEqual(
+                StoreState.query.one().payload["priceHistory"][0]
+                ["productName"], "Arroz")
+
 
 if __name__ == "__main__":
     unittest.main()
