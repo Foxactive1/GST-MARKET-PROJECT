@@ -356,7 +356,7 @@ pedidos:'Pedidos de Compra',
 
 'price-monitor':'Inteligência de Preços',
 
-'price-survey':'Coleta de Preços',
+'price-survey':'Coleta de Campo',
 
 usuarios:'Usuários',
 
@@ -495,7 +495,7 @@ pedidos:'Pedidos de Compra',
 
 'price-monitor':'Inteligência de Preços',
 
-'price-survey':'Coleta de Preços',
+'price-survey':'Coleta de Campo',
 
 usuarios:'Usuários',
 
