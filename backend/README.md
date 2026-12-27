@@ -46,6 +46,9 @@ O health check em `/api/health` confirma que a API consegue consultar o Neon. O 
 - `GET /api/state` — leitura do snapshot remoto e sua versão; permanece disponível para bootstrap/compatibilidade.
 - `PUT /api/state` — **descontinuado (HTTP 410 Gone)**. Não use para escrita: a rota antiga gravava somente JSON e podia divergir das tabelas relacionais.
 - `PUT /api/sync/snapshot` — contrato oficial de escrita/sincronização. Exige JWT, aplica o snapshot nas tabelas relacionais em uma transação, usa controle otimista de versão, mantém o backup JSON e registra histórico versionado. Também processa `deletions` como tombstones/soft-delete e devolve `deletions_applied`, `deletions_rejected` e `tombstoned_skipped`.
+
+- `POST /api/stock-movements` — registra evento append-only de estoque com JWT, produto pertencente à loja autenticada e ID idempotente. O endpoint **não altera o saldo do produto**; o saldo continua sendo atualizado pelo fluxo de estado/snapshot já existente.
+- `GET /api/stock-movements?product_id=<id>&limit=100&offset=0` — lista o histórico paginado da própria loja (limite máximo 200).
 - `GET /api/health` — verificação da conexão ao banco.
 - `GET /api/prices/history?limit=200` — consulta o histórico relacional da loja autenticada (admin).
 - `POST /api/prices/history` — grava uma cotação ou lote `{ \"items\": [...] }`; IDs repetidos são ignorados.
