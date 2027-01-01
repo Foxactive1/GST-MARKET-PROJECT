@@ -1,0 +1,4 @@
+nome,cpf,fone,email,birthDate,gender
+Cliente Fictício Um,000.000.000-00,(00) 90000-0001,cliente.um@example.invalid,1990-01-01,F
+Cliente Fictício Dois,111.111.111-11,(00) 90000-0002,cliente.dois@example.invalid,1991-02-02,M
+Cliente Fictício Três,222.222.222-22,(00) 90000-0003,cliente.tres@example.invalid,1992-03-03,F
