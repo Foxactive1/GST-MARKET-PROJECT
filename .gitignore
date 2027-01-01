@@ -9,3 +9,6 @@ instance/
 *.db
 .pytest_cache/
 .mypy_cache/
+
+# Dados de clientes nunca entram no versionamento (fixture fictícia em tests/fixtures/)
+/clientes.csv
